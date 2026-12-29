@@ -155,6 +155,69 @@ didimp bench --input benchmarks/data/scale.csv --runs 3 --threads 0 --bootstrap-
 
 Standalone estimator subcommands are also available: `didimp sunab`, `didimp dcdh`, and `didimp honestdid` (run `didimp --help` for column-override and inference flags).
 
+### Python, R & Stata Wrappers (Zero Extra Crates)
+
+Applied economics and finance researchers can invoke the compiled `didimp` release binary directly from Python, R, or Stata with zero FFI/PyO3/Rcpp extensions or extra crates. Each wrapper auto-discovers `target/release/didimp`, `$CARGO_TARGET_DIR/release/didimp`, `$DIDIMP_BIN`, or `didimp` on `$PATH`, marshals panel data through a temporary CSV, and parses the structured JSON output into native arrays, data frames, or `e()`/`r()` results.
+
+#### Python ([`wrappers/python/didimp_py.py`](wrappers/python/didimp_py.py))
+
+Requires only Python's standard library and `numpy` (`pandas`/`polars` DataFrames, column dicts, row-dict lists, structured NumPy arrays, and CSV paths are all accepted). Returns typed dataclasses with `numpy.ndarray` estimates, standard errors, `vcov` matrices, and HonestDiD sensitivity grids:
+
+```python
+from wrappers.python import didimp_py as didimp
+
+panel = didimp.make_example_panel(n_units=24, n_periods=8, true_att=2.0)  # or a DataFrame / CSV path
+res = didimp.estimate(panel, bootstrap_reps=200, full_if=True)
+
+res.sun_abraham.event_times, res.sun_abraham.estimates, res.sun_abraham.vcov  # NumPy arrays
+res.dcdh.did_m["estimate"], res.dcdh.dynamic_estimates
+res.honest_did.smoothness_sd.id_breakdown, res.honest_did.relative_magnitude_rm.ci_lower
+```
+
+Run the built-in doctests and example directly:
+
+```bash
+python3 -m doctest -v wrappers/python/didimp_py.py
+python3 wrappers/python/didimp_py.py
+```
+
+#### R ([`wrappers/r/didimp.R`](wrappers/r/didimp.R))
+
+Uses `data.table::fwrite()` for fast CSV marshaling (with `utils::write.csv()` fallback) and a built-in pure base-R JSON parser (no `jsonlite` required). Returns a tidy `didimp_result` list containing `data.frame` tables and named `vcov` matrices:
+
+```r
+source("wrappers/r/didimp.R")
+
+panel <- didimp_example_panel(n_units = 24L, n_periods = 8L, true_att = 2.0)
+res   <- didimp(panel, bootstrap_reps = 200L, full_if = TRUE)
+print(res)
+
+res$sun_abraham$event_study             # tidy data.frame (event_time, estimate, std_error, ci_lower, ci_upper, ...)
+res$sun_abraham$vcov                    # named numeric vcov matrix
+res$dcdh$event_study                    # combined placebos + dynamic data.frame
+res$honest_did$smoothness_sd$points     # Delta^SD identified sets & FLCI CIs
+```
+
+Standalone helpers are also provided: `didimp_sunab()`, `didimp_dcdh()`, and `didimp_honestdid()`.
+
+#### Stata ([`wrappers/stata/didimp.ado`](wrappers/stata/didimp.ado))
+
+Wraps `didimp` via temporary full-precision CSV + `shell` and parses JSON inside pure built-in Mata (zero SSC dependencies). Posts `e(b)` and `e(V)` (compatible with `ereturn display`, `test`, `esttab`, `coefplot`), stores matrices (`e(event_study)`, `e(dcdh_placebos)`, `e(dcdh_dynamic)`, `e(honest_sd)`, `e(honest_rm)`), and exposes headline scalars in both `e()` and `r()`:
+
+```stata
+adopath ++ "wrappers/stata"
+
+didimp outcome treatment [aw=weight], unit(unit_id) time(year) cluster(cluster_id) ///
+    covariates(x1 x2) fullif bootstrap(200)
+
+display e(att_overall) e(att_overall_se) e(did_m) e(honest_sd_bd_id) e(honest_rm_bd_id)
+display r(att_overall) r(did_m)          // headline scalars mirrored in r()
+matrix list e(event_study)
+matrix list e(honest_sd)
+```
+
+Use `method(sunab)`, `method(dcdh)`, or `method(honestdid)` to run an individual estimator, and `binary("/path/to/didimp")` (or environment variable `DIDIMP_BIN`) to override binary discovery.
+
 ### Rust Library API Example
 
 ```rust
