@@ -6,4 +6,8 @@ license.workspace = true
 authors.workspace = true
 description = "Core pure-Rust econometric library for Sun-Abraham IW DiD, de Chaisemartin-D'Haultfoeuille DID_M/DID_l, and Rambachan-Roth HonestDiD sensitivity bounds"
 
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
+
 [dependencies]
