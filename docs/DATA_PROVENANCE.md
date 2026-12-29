@@ -7,6 +7,7 @@ This document records the exact empirical calibration sources and deterministic 
 | File | Verified Rows | Coverage Observed in File | Role in `didimp-rs` |
 | --- | ---: | --- | --- |
 | `cms_medicaid_sdud_real.csv` | 20,000 (8,206 positive non-suppressed rows) | State `AK`, `record_year = 2026`, `quarter` in `{1, 2}`, `utilization_type = FFSU` | Empirical outcome scale calibration (`log(medicaid_amount_reimbursed)`: mean `7.041125179698308`, sample SD `1.6025957308762175`). |
+| `fdic_sod_hhi_real.csv` | 20,000 (`19,589` county + `411` state rows) | FDIC Summary of Deposits, `2019–2025`, 59 jurisdictions (`3,091` balanced U.S. counties across `50` state clusters in `2020–2025`, `M = 18,546` obs) | Direct real public-data empirical replication in [`examples/real_data_analysis.py`](../examples/real_data_analysis.py) and [`docs/EMPIRICAL_RESULTS.md`](EMPIRICAL_RESULTS.md) (staggered bank exit & non-staggered DOJ/FTC `HHI >= 2500` switching). |
 
 Because `cms_medicaid_sdud_real.csv` in `$REAL_DATA_DIR` covers only one state (`AK`) and two quarters (`2026 Q1–Q2`), it cannot serve directly as a multi-state, multi-year policy-adoption panel. No raw real CSV files are copied into git.
 
