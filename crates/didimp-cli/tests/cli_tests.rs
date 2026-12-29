@@ -287,6 +287,8 @@ fn cli_bench_subcommand_outputs_cold_and_warm_timings() -> std::io::Result<()> {
     assert!(stdout.contains("\"command\": \"bench\""));
     assert!(stdout.contains("\"cold_ms\":"));
     assert!(stdout.contains("\"median_ms\":"));
+    assert!(stdout.contains("\"scale_ms_median\":"));
+    assert!(stdout.contains("\"threads_scaling\":"));
     assert!(stdout.contains("\"warm_runs_ms\":"));
     assert!(stdout.contains("\"key_estimates\":"));
     Ok(())

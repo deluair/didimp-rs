@@ -439,22 +439,22 @@ fn kahan_add(sum: &mut f64, comp: &mut f64, val: f64) {
     *sum = t;
 }
 
-/// Precomputed contiguous transition record for zero-allocation bootstrap evaluation of DID_M.
+/// Pre-aggregated per-cluster transition record for O(G) zero-allocation DID_M bootstrap evaluation.
 #[derive(Debug, Clone, Copy)]
-struct TransitionRec {
+struct ClusterTransitionRec {
     cluster: u32,
     d_prev: u32,
     kind: u8, // 0 = stayer, 1 = joiner, 2 = leaver
-    weight: f64,
-    dy: f64,
-    dd: f64,
+    w_sum: f64,
+    w_dy_sum: f64,
+    w_dd_sum: f64,
 }
 
-/// Flattened CSR table of valid DID_M / DID_M^pl transitions across periods.
+/// Flattened CSR table of cluster-aggregated DID_M / DID_M^pl transitions across periods.
 struct PreparedDidM {
     n_levels: usize,
     period_offsets: Vec<usize>,
-    recs: Vec<TransitionRec>,
+    recs: Vec<ClusterTransitionRec>,
 }
 
 /// Per-thread reusable scratch buffers for zero-allocation DID_M bootstrap evaluation.
@@ -538,7 +538,17 @@ impl PreparedDidM {
 
         let mut has_stayer = vec![false; n_lvl];
         let mut has_switcher = vec![false; n_lvl];
-        let mut tmp_recs: Vec<TransitionRec> = Vec::with_capacity(idx.n_units);
+        let n_cl = idx.n_clusters;
+        // Per-(d_prev, kind, cluster) Neumaier accumulators for exact cluster pre-aggregation.
+        let stride = n_cl * 3;
+        let mut w_s = vec![0.0_f64; n_lvl * stride];
+        let mut w_c = vec![0.0_f64; n_lvl * stride];
+        let mut wdy_s = vec![0.0_f64; n_lvl * stride];
+        let mut wdy_c = vec![0.0_f64; n_lvl * stride];
+        let mut wdd_s = vec![0.0_f64; n_lvl * stride];
+        let mut wdd_c = vec![0.0_f64; n_lvl * stride];
+        let mut touched: Vec<usize> = Vec::with_capacity(n_cl.min(idx.n_units) * 2);
+        let mut seen_slot = vec![false; n_lvl * stride];
 
         for s in start_s..idx.n_periods {
             if require_consecutive {
@@ -551,7 +561,16 @@ impl PreparedDidM {
             }
             has_stayer.fill(false);
             has_switcher.fill(false);
-            tmp_recs.clear();
+            for &slot in &touched {
+                w_s[slot] = 0.0;
+                w_c[slot] = 0.0;
+                wdy_s[slot] = 0.0;
+                wdy_c[slot] = 0.0;
+                wdd_s[slot] = 0.0;
+                wdd_c[slot] = 0.0;
+                seen_slot[slot] = false;
+            }
+            touched.clear();
 
             for u in 0..idx.n_units {
                 let Some(row_s) = idx.obs_at(u, s) else {
@@ -577,38 +596,53 @@ impl PreparedDidM {
 
                 let (kind, dd) = if d_curr == d_prev {
                     has_stayer[d_prev] = true;
-                    (0u8, 0.0)
+                    (0usize, 0.0)
                 } else if d_curr > d_prev {
                     has_switcher[d_prev] = true;
                     (
-                        1u8,
+                        1usize,
                         idx.panel.treatment[row_s] - idx.panel.treatment[row_prev],
                     )
                 } else {
                     has_switcher[d_prev] = true;
                     (
-                        2u8,
+                        2usize,
                         idx.panel.treatment[row_prev] - idx.panel.treatment[row_s],
                     )
                 };
 
-                tmp_recs.push(TransitionRec {
-                    cluster: idx.panel.cluster_idx[row_s] as u32,
-                    d_prev: d_prev as u32,
-                    kind,
-                    weight: idx.panel.weights[row_s],
-                    dy,
-                    dd,
-                });
+                let g = idx.panel.cluster_idx[row_s];
+                let w = idx.panel.weights[row_s];
+                let slot = d_prev * stride + kind * n_cl + g;
+                if !seen_slot[slot] {
+                    seen_slot[slot] = true;
+                    touched.push(slot);
+                }
+                kahan_add(&mut w_s[slot], &mut w_c[slot], w);
+                kahan_add(&mut wdy_s[slot], &mut wdy_c[slot], w * dy);
+                if kind != 0 {
+                    kahan_add(&mut wdd_s[slot], &mut wdd_c[slot], w * dd);
+                }
             }
 
             let mut pushed = false;
-            for rec in &tmp_recs {
-                let d = rec.d_prev as usize;
-                if has_stayer[d] && has_switcher[d] {
-                    recs.push(*rec);
-                    pushed = true;
+            for &slot in &touched {
+                let d = slot / stride;
+                if !has_stayer[d] || !has_switcher[d] {
+                    continue;
                 }
+                let rem = slot % stride;
+                let kind = (rem / n_cl) as u8;
+                let g = (rem % n_cl) as u32;
+                recs.push(ClusterTransitionRec {
+                    cluster: g,
+                    d_prev: d as u32,
+                    kind,
+                    w_sum: w_s[slot] + w_c[slot],
+                    w_dy_sum: wdy_s[slot] + wdy_c[slot],
+                    w_dd_sum: wdd_s[slot] + wdd_c[slot],
+                });
+                pushed = true;
             }
             if pushed {
                 period_offsets.push(recs.len());
@@ -622,7 +656,7 @@ impl PreparedDidM {
         }
     }
 
-    /// Evaluates DID_M / DID_M^pl for bootstrap cluster weights with zero heap allocations.
+    /// Evaluates DID_M / DID_M^pl for bootstrap cluster weights in O(G) per period with zero heap allocations.
     #[inline]
     fn eval_bootstrap(&self, cluster_mult: &[u32], ws: &mut DidMWorkspace) -> f64 {
         let n_lvl = self.n_levels;
@@ -639,33 +673,40 @@ impl PreparedDidM {
             ws.clear();
             let slice = &self.recs[win[0]..win[1]];
             for rec in slice {
-                let mult = cluster_mult[rec.cluster as usize];
-                if mult == 0 {
+                let mf = cluster_mult[rec.cluster as usize] as f64;
+                if mf == 0.0 {
                     continue;
                 }
-                let w = (mult as f64) * rec.weight;
                 let d = rec.d_prev as usize;
                 match rec.kind {
                     0 => {
-                        kahan_add(&mut ws.n0[d], &mut ws.n0_c[d], w);
-                        kahan_add(&mut ws.sum_dy0[d], &mut ws.sum_dy0_c[d], w * rec.dy);
+                        kahan_add(&mut ws.n0[d], &mut ws.n0_c[d], mf * rec.w_sum);
+                        kahan_add(&mut ws.sum_dy0[d], &mut ws.sum_dy0_c[d], mf * rec.w_dy_sum);
                     }
                     1 => {
-                        kahan_add(&mut ws.n_plus[d], &mut ws.n_plus_c[d], w);
-                        kahan_add(&mut ws.sum_dy_plus[d], &mut ws.sum_dy_plus_c[d], w * rec.dy);
-                        kahan_add(&mut ws.sum_dd_plus[d], &mut ws.sum_dd_plus_c[d], w * rec.dd);
+                        kahan_add(&mut ws.n_plus[d], &mut ws.n_plus_c[d], mf * rec.w_sum);
+                        kahan_add(
+                            &mut ws.sum_dy_plus[d],
+                            &mut ws.sum_dy_plus_c[d],
+                            mf * rec.w_dy_sum,
+                        );
+                        kahan_add(
+                            &mut ws.sum_dd_plus[d],
+                            &mut ws.sum_dd_plus_c[d],
+                            mf * rec.w_dd_sum,
+                        );
                     }
                     _ => {
-                        kahan_add(&mut ws.n_minus[d], &mut ws.n_minus_c[d], w);
+                        kahan_add(&mut ws.n_minus[d], &mut ws.n_minus_c[d], mf * rec.w_sum);
                         kahan_add(
                             &mut ws.sum_dy_minus[d],
                             &mut ws.sum_dy_minus_c[d],
-                            w * rec.dy,
+                            mf * rec.w_dy_sum,
                         );
                         kahan_add(
                             &mut ws.sum_dd_minus[d],
                             &mut ws.sum_dd_minus_c[d],
-                            w * rec.dd,
+                            mf * rec.w_dd_sum,
                         );
                     }
                 }
@@ -710,21 +751,21 @@ impl PreparedDidM {
     }
 }
 
-/// Precomputed flat control record for zero-allocation dynamic horizon bootstrap evaluation.
+/// Pre-aggregated per-cluster control record for O(G) zero-allocation horizon bootstrap.
 #[derive(Debug, Clone, Copy)]
 struct HorizonCtrlRec {
     cluster: u32,
-    weight: f64,
-    dy: f64,
+    w_sum: f64,
+    w_dy_sum: f64,
 }
 
-/// Precomputed flat switcher record for zero-allocation dynamic horizon bootstrap evaluation.
+/// Pre-aggregated per-cluster switcher record for O(G) zero-allocation horizon bootstrap.
 #[derive(Debug, Clone, Copy)]
 struct HorizonSwRec {
     cluster: u32,
-    weight: f64,
-    dy: f64,
-    sign: f64,
+    w_sum: f64,
+    w_sign_sum: f64,
+    w_sign_dy_sum: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -783,8 +824,21 @@ impl PreparedHorizon {
         }
 
         let n_lvl = idx.n_levels;
-        let mut sw_by_d: Vec<Vec<HorizonSwRec>> = vec![Vec::new(); n_lvl];
-        let mut ct_by_d: Vec<Vec<HorizonCtrlRec>> = vec![Vec::new(); n_lvl];
+        let n_cl = idx.n_clusters;
+        let mut sw_w_s = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_w_c = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_ws_s = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_ws_c = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_wsdy_s = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_wsdy_c = vec![0.0_f64; n_lvl * n_cl];
+        let mut ct_w_s = vec![0.0_f64; n_lvl * n_cl];
+        let mut ct_w_c = vec![0.0_f64; n_lvl * n_cl];
+        let mut ct_wdy_s = vec![0.0_f64; n_lvl * n_cl];
+        let mut ct_wdy_c = vec![0.0_f64; n_lvl * n_cl];
+        let mut sw_seen = vec![false; n_lvl * n_cl];
+        let mut ct_seen = vec![false; n_lvl * n_cl];
+        let mut sw_touched: Vec<Vec<usize>> = vec![Vec::new(); n_lvl];
+        let mut ct_touched: Vec<Vec<usize>> = vec![Vec::new(); n_lvl];
 
         for f in f_start..f_end {
             let base_t = f - 1;
@@ -820,11 +874,25 @@ impl PreparedHorizon {
                     f - 1 + horizon
                 };
 
-            for v in &mut sw_by_d {
-                v.clear();
-            }
-            for v in &mut ct_by_d {
-                v.clear();
+            for d in 0..n_lvl {
+                for &slot in &sw_touched[d] {
+                    sw_w_s[slot] = 0.0;
+                    sw_w_c[slot] = 0.0;
+                    sw_ws_s[slot] = 0.0;
+                    sw_ws_c[slot] = 0.0;
+                    sw_wsdy_s[slot] = 0.0;
+                    sw_wsdy_c[slot] = 0.0;
+                    sw_seen[slot] = false;
+                }
+                sw_touched[d].clear();
+                for &slot in &ct_touched[d] {
+                    ct_w_s[slot] = 0.0;
+                    ct_w_c[slot] = 0.0;
+                    ct_wdy_s[slot] = 0.0;
+                    ct_wdy_c[slot] = 0.0;
+                    ct_seen[slot] = false;
+                }
+                ct_touched[d].clear();
             }
 
             for u in 0..idx.n_units {
@@ -839,8 +907,9 @@ impl PreparedHorizon {
                 };
                 let weight_row = if is_placebo { row_base } else { row_target };
                 let w = idx.panel.weights[weight_row];
-                let cluster = idx.panel.cluster_idx[weight_row] as u32;
+                let g = idx.panel.cluster_idx[weight_row];
                 let dy = idx.panel.outcome[row_target] - idx.panel.outcome[row_base];
+                let slot = d0 * n_cl + g;
 
                 match idx.first_switch[u] {
                     Some(fu) if fu == f => {
@@ -850,40 +919,57 @@ impl PreparedHorizon {
                         {
                             continue;
                         }
-                        sw_by_d[d0].push(HorizonSwRec {
-                            cluster,
-                            weight: w,
-                            dy,
-                            sign: idx.switch_sign[u],
-                        });
+                        if !sw_seen[slot] {
+                            sw_seen[slot] = true;
+                            sw_touched[d0].push(slot);
+                        }
+                        let ws_val = w * idx.switch_sign[u];
+                        kahan_add(&mut sw_w_s[slot], &mut sw_w_c[slot], w);
+                        kahan_add(&mut sw_ws_s[slot], &mut sw_ws_c[slot], ws_val);
+                        kahan_add(&mut sw_wsdy_s[slot], &mut sw_wsdy_c[slot], ws_val * dy);
                     }
                     None => {
-                        ct_by_d[d0].push(HorizonCtrlRec {
-                            cluster,
-                            weight: w,
-                            dy,
-                        });
+                        if !ct_seen[slot] {
+                            ct_seen[slot] = true;
+                            ct_touched[d0].push(slot);
+                        }
+                        kahan_add(&mut ct_w_s[slot], &mut ct_w_c[slot], w);
+                        kahan_add(&mut ct_wdy_s[slot], &mut ct_wdy_c[slot], w * dy);
                     }
                     Some(fu) if fu > ctrl_cutoff => {
-                        ct_by_d[d0].push(HorizonCtrlRec {
-                            cluster,
-                            weight: w,
-                            dy,
-                        });
+                        if !ct_seen[slot] {
+                            ct_seen[slot] = true;
+                            ct_touched[d0].push(slot);
+                        }
+                        kahan_add(&mut ct_w_s[slot], &mut ct_w_c[slot], w);
+                        kahan_add(&mut ct_wdy_s[slot], &mut ct_wdy_c[slot], w * dy);
                     }
                     Some(_) => {}
                 }
             }
 
             for d in 0..n_lvl {
-                if sw_by_d[d].is_empty() || ct_by_d[d].is_empty() {
+                if sw_touched[d].is_empty() || ct_touched[d].is_empty() {
                     continue;
                 }
                 let ct_start = controls.len();
-                controls.extend_from_slice(&ct_by_d[d]);
+                for &slot in &ct_touched[d] {
+                    controls.push(HorizonCtrlRec {
+                        cluster: (slot % n_cl) as u32,
+                        w_sum: ct_w_s[slot] + ct_w_c[slot],
+                        w_dy_sum: ct_wdy_s[slot] + ct_wdy_c[slot],
+                    });
+                }
                 let ct_end = controls.len();
                 let sw_start = switchers.len();
-                switchers.extend_from_slice(&sw_by_d[d]);
+                for &slot in &sw_touched[d] {
+                    switchers.push(HorizonSwRec {
+                        cluster: (slot % n_cl) as u32,
+                        w_sum: sw_w_s[slot] + sw_w_c[slot],
+                        w_sign_sum: sw_ws_s[slot] + sw_ws_c[slot],
+                        w_sign_dy_sum: sw_wsdy_s[slot] + sw_wsdy_c[slot],
+                    });
+                }
                 let sw_end = switchers.len();
                 cells.push(HorizonCellRange {
                     ct_start,
@@ -901,7 +987,8 @@ impl PreparedHorizon {
         }
     }
 
-    /// Evaluates DID_l / DID_l^pl for bootstrap cluster weights with zero heap allocations.
+    /// Evaluates DID_l / DID_l^pl for bootstrap cluster weights in O(G) using branchless 4x-unrolled
+    /// FMA-friendly accumulators with zero heap allocations.
     #[inline]
     fn eval_bootstrap(&self, cluster_mult: &[u32]) -> f64 {
         let mut num_sum = 0.0_f64;
@@ -910,35 +997,74 @@ impl PreparedHorizon {
         let mut n_ell_comp = 0.0_f64;
 
         for cell in &self.cells {
-            let mut n0 = 0.0_f64;
-            let mut n0_c = 0.0_f64;
-            let mut dy0 = 0.0_f64;
-            let mut dy0_c = 0.0_f64;
-            for rec in &self.controls[cell.ct_start..cell.ct_end] {
-                let mult = cluster_mult[rec.cluster as usize];
-                if mult == 0 {
-                    continue;
-                }
-                let w = (mult as f64) * rec.weight;
-                kahan_add(&mut n0, &mut n0_c, w);
-                kahan_add(&mut dy0, &mut dy0_c, w * rec.dy);
+            let ct = &self.controls[cell.ct_start..cell.ct_end];
+            let (ct_chunks, ct_rem) = ct.as_chunks::<4>();
+            let (mut n0_0, mut n0_1, mut n0_2, mut n0_3) = (0.0, 0.0, 0.0, 0.0);
+            let (mut dy0_0, mut dy0_1, mut dy0_2, mut dy0_3) = (0.0, 0.0, 0.0, 0.0);
+            for ch in ct_chunks {
+                let m0 = cluster_mult[ch[0].cluster as usize] as f64;
+                let m1 = cluster_mult[ch[1].cluster as usize] as f64;
+                let m2 = cluster_mult[ch[2].cluster as usize] as f64;
+                let m3 = cluster_mult[ch[3].cluster as usize] as f64;
+                n0_0 += m0 * ch[0].w_sum;
+                n0_1 += m1 * ch[1].w_sum;
+                n0_2 += m2 * ch[2].w_sum;
+                n0_3 += m3 * ch[3].w_sum;
+                dy0_0 += m0 * ch[0].w_dy_sum;
+                dy0_1 += m1 * ch[1].w_dy_sum;
+                dy0_2 += m2 * ch[2].w_dy_sum;
+                dy0_3 += m3 * ch[3].w_dy_sum;
             }
-            let n0_tot = n0 + n0_c;
+            let mut n0_tail = 0.0_f64;
+            let mut dy0_tail = 0.0_f64;
+            for rec in ct_rem {
+                let mf = cluster_mult[rec.cluster as usize] as f64;
+                n0_tail += mf * rec.w_sum;
+                dy0_tail += mf * rec.w_dy_sum;
+            }
+            let n0_tot = (n0_0 + n0_1) + (n0_2 + n0_3) + n0_tail;
             if n0_tot <= 0.0 {
                 continue;
             }
-            let mean_dy0 = (dy0 + dy0_c) / n0_tot;
+            let mean_dy0 = ((dy0_0 + dy0_1) + (dy0_2 + dy0_3) + dy0_tail) / n0_tot;
 
-            for rec in &self.switchers[cell.sw_start..cell.sw_end] {
-                let mult = cluster_mult[rec.cluster as usize];
-                if mult == 0 {
-                    continue;
-                }
-                let w = (mult as f64) * rec.weight;
-                let did_i = rec.sign * (rec.dy - mean_dy0);
-                kahan_add(&mut num_sum, &mut num_comp, w * did_i);
-                kahan_add(&mut n_ell, &mut n_ell_comp, w);
+            let sw = &self.switchers[cell.sw_start..cell.sw_end];
+            let (sw_chunks, sw_rem) = sw.as_chunks::<4>();
+            let (mut w_0, mut w_1, mut w_2, mut w_3) = (0.0, 0.0, 0.0, 0.0);
+            let (mut ws_0, mut ws_1, mut ws_2, mut ws_3) = (0.0, 0.0, 0.0, 0.0);
+            let (mut wsd_0, mut wsd_1, mut wsd_2, mut wsd_3) = (0.0, 0.0, 0.0, 0.0);
+            for ch in sw_chunks {
+                let m0 = cluster_mult[ch[0].cluster as usize] as f64;
+                let m1 = cluster_mult[ch[1].cluster as usize] as f64;
+                let m2 = cluster_mult[ch[2].cluster as usize] as f64;
+                let m3 = cluster_mult[ch[3].cluster as usize] as f64;
+                w_0 += m0 * ch[0].w_sum;
+                w_1 += m1 * ch[1].w_sum;
+                w_2 += m2 * ch[2].w_sum;
+                w_3 += m3 * ch[3].w_sum;
+                ws_0 += m0 * ch[0].w_sign_sum;
+                ws_1 += m1 * ch[1].w_sign_sum;
+                ws_2 += m2 * ch[2].w_sign_sum;
+                ws_3 += m3 * ch[3].w_sign_sum;
+                wsd_0 += m0 * ch[0].w_sign_dy_sum;
+                wsd_1 += m1 * ch[1].w_sign_dy_sum;
+                wsd_2 += m2 * ch[2].w_sign_dy_sum;
+                wsd_3 += m3 * ch[3].w_sign_dy_sum;
             }
+            let mut w_tail = 0.0_f64;
+            let mut ws_tail = 0.0_f64;
+            let mut wsd_tail = 0.0_f64;
+            for rec in sw_rem {
+                let mf = cluster_mult[rec.cluster as usize] as f64;
+                w_tail += mf * rec.w_sum;
+                ws_tail += mf * rec.w_sign_sum;
+                wsd_tail += mf * rec.w_sign_dy_sum;
+            }
+            let cell_w = (w_0 + w_1) + (w_2 + w_3) + w_tail;
+            let cell_ws = (ws_0 + ws_1) + (ws_2 + ws_3) + ws_tail;
+            let cell_wsd = (wsd_0 + wsd_1) + (wsd_2 + wsd_3) + wsd_tail;
+            kahan_add(&mut num_sum, &mut num_comp, cell_wsd - cell_ws * mean_dy0);
+            kahan_add(&mut n_ell, &mut n_ell_comp, cell_w);
         }
 
         let denom = n_ell + n_ell_comp;
@@ -1306,6 +1432,10 @@ fn eval_did_horizon(
 
     let mut sw_recs: Vec<SwitcherRecord> = Vec::new();
     let mut ct_recs: Vec<ControlRecord> = Vec::new();
+    let mut sw_by_d: Vec<Vec<(usize, usize, usize, f64)>> = vec![Vec::new(); n_lvl];
+    let mut ct_by_d: Vec<Vec<(usize, usize, usize, f64)>> = vec![Vec::new(); n_lvl];
+    let mut n0_vec: Vec<f64> = Vec::new();
+    let mut dy0_vec: Vec<f64> = Vec::new();
 
     for f in f_start..f_end {
         let base_t = f - 1;
@@ -1340,9 +1470,13 @@ fn eval_did_horizon(
             f - 1 + horizon
         };
 
-        // Group switchers and eligible controls at this f by status-quo level d.
-        let mut sw_by_d: Vec<Vec<(usize, usize, usize, f64)>> = vec![Vec::new(); n_lvl];
-        let mut ct_by_d: Vec<Vec<(usize, usize, usize, f64)>> = vec![Vec::new(); n_lvl];
+        // Reuse per-level scratch vectors across f iterations.
+        for v in &mut sw_by_d {
+            v.clear();
+        }
+        for v in &mut ct_by_d {
+            v.clear();
+        }
 
         for u in 0..idx.n_units {
             let Some(d0) = idx.d0_level[u] else {
@@ -1385,8 +1519,10 @@ fn eval_did_horizon(
             if sw_by_d[d].is_empty() || ct_by_d[d].is_empty() {
                 continue;
             }
-            let mut n0_vec = Vec::with_capacity(ct_by_d[d].len());
-            let mut dy0_vec = Vec::with_capacity(ct_by_d[d].len());
+            n0_vec.clear();
+            dy0_vec.clear();
+            n0_vec.reserve(ct_by_d[d].len());
+            dy0_vec.reserve(ct_by_d[d].len());
             for &(_, row_base, row_target, w) in &ct_by_d[d] {
                 let dy = idx.panel.outcome[row_target] - idx.panel.outcome[row_base];
                 n0_vec.push(w);

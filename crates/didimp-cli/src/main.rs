@@ -1647,6 +1647,38 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
     let mean_ms = warm_totals.iter().sum::<f64>() / (warm_totals.len() as f64);
+    let median_sa_ms = median_f64(&warm_sa);
+    let median_dcdh_ms = median_f64(&warm_dcdh);
+    let median_honest_ms = median_f64(&warm_honest);
+
+    // Measure 1-thread vs N-thread scaling on the exact same panel and pipeline settings.
+    let resolved_n = resolved_thread_count(opts.threads);
+    let (threads_1_ms, threads_1_sa_ms, threads_1_dcdh_ms, threads_1_honest_ms) = if resolved_n > 1
+    {
+        let mut opts_1 = opts.clone();
+        opts_1.threads = 1;
+        let _cold_1 = run_pipeline(&panel, &opts_1)?;
+        let mut w1_tot = Vec::with_capacity(opts.runs);
+        let mut w1_sa = Vec::with_capacity(opts.runs);
+        let mut w1_dc = Vec::with_capacity(opts.runs);
+        let mut w1_hd = Vec::with_capacity(opts.runs);
+        for _ in 0..opts.runs {
+            let r1 = run_pipeline(&panel, &opts_1)?;
+            w1_tot.push(r1.elapsed_ms);
+            w1_sa.push(r1.sun_abraham_ms);
+            w1_dc.push(r1.dcdh_ms);
+            w1_hd.push(r1.honest_ms);
+        }
+        (
+            median_f64(&w1_tot),
+            median_f64(&w1_sa),
+            median_f64(&w1_dc),
+            median_f64(&w1_hd),
+        )
+    } else {
+        (median_ms, median_sa_ms, median_dcdh_ms, median_honest_ms)
+    };
+    let scaling_speedup = threads_1_ms / median_ms.max(1e-6);
 
     let key_estimates = JsonValue::Object(vec![
         (
@@ -1724,7 +1756,7 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         ),
         (
             "threads_resolved".to_string(),
-            JsonValue::Int(resolved_thread_count(opts.threads) as i64),
+            JsonValue::Int(resolved_n as i64),
         ),
         (
             "bootstrap_reps".to_string(),
@@ -1741,9 +1773,31 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         ("csv_load_ms".to_string(), JsonValue::Float(load_ms)),
         ("cold_ms".to_string(), JsonValue::Float(cold_ms)),
         ("median_ms".to_string(), JsonValue::Float(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Float(median_ms)),
         ("min_ms".to_string(), JsonValue::Float(min_ms)),
         ("max_ms".to_string(), JsonValue::Float(max_ms)),
         ("mean_ms".to_string(), JsonValue::Float(mean_ms)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1".to_string(), JsonValue::Int(1)),
+                ("threads_1_ms".to_string(), JsonValue::Float(threads_1_ms)),
+                ("threads_n".to_string(), JsonValue::Int(resolved_n as i64)),
+                ("threads_n_ms".to_string(), JsonValue::Float(median_ms)),
+                ("speedup_x".to_string(), JsonValue::Float(scaling_speedup)),
+                (
+                    "threads_1_component_ms".to_string(),
+                    JsonValue::Object(vec![
+                        ("sun_abraham".to_string(), JsonValue::Float(threads_1_sa_ms)),
+                        ("dcdh".to_string(), JsonValue::Float(threads_1_dcdh_ms)),
+                        (
+                            "honest_did".to_string(),
+                            JsonValue::Float(threads_1_honest_ms),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
         (
             "warm_runs_ms".to_string(),
             JsonValue::Array(warm_totals.into_iter().map(JsonValue::Float).collect()),
@@ -1759,15 +1813,9 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         (
             "median_component_ms".to_string(),
             JsonValue::Object(vec![
-                (
-                    "sun_abraham".to_string(),
-                    JsonValue::Float(median_f64(&warm_sa)),
-                ),
-                ("dcdh".to_string(), JsonValue::Float(median_f64(&warm_dcdh))),
-                (
-                    "honest_did".to_string(),
-                    JsonValue::Float(median_f64(&warm_honest)),
-                ),
+                ("sun_abraham".to_string(), JsonValue::Float(median_sa_ms)),
+                ("dcdh".to_string(), JsonValue::Float(median_dcdh_ms)),
+                ("honest_did".to_string(), JsonValue::Float(median_honest_ms)),
             ]),
         ),
         ("key_estimates".to_string(), key_estimates),

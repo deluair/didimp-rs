@@ -215,6 +215,7 @@ pub(crate) struct SimplexWorkspace {
     eta_cols: Vec<f64>,
     eta_rows: Vec<usize>,
     is_basic: Vec<bool>,
+    basis: Vec<usize>,
     x_b: Vec<f64>,
     c_b: Vec<f64>,
     y: Vec<f64>,
@@ -233,6 +234,7 @@ impl SimplexWorkspace {
             eta_cols: Vec::with_capacity(cap_etas * m),
             eta_rows: Vec::with_capacity(cap_etas),
             is_basic: vec![false; n],
+            basis: vec![0; m],
             x_b: vec![0.0; m],
             c_b: vec![0.0; m],
             y: vec![0.0; m],
@@ -249,6 +251,9 @@ impl SimplexWorkspace {
         if self.is_basic.len() < n {
             self.is_basic.resize(n, false);
         }
+        if self.basis.len() != m {
+            self.basis.resize(m, 0);
+        }
         if self.x_b.len() != m {
             self.x_b.resize(m, 0.0);
             self.c_b.resize(m, 0.0);
@@ -257,6 +262,27 @@ impl SimplexWorkspace {
             self.d.resize(m, 0.0);
             self.u_tmp.resize(m, 0.0);
         }
+    }
+
+    fn load_cached_basis(
+        &mut self,
+        b_mat: &Matrix,
+        lu: &LuDecomposition,
+        init_is_basic: &[bool],
+        init_basis: &[usize],
+        init_x_b: &[f64],
+    ) {
+        let m = init_basis.len();
+        self.b_mat.as_mut_slice().copy_from_slice(b_mat.as_slice());
+        self.lu.n = lu.n;
+        self.lu.lu.as_mut_slice().copy_from_slice(lu.lu.as_slice());
+        self.lu.piv.copy_from_slice(&lu.piv);
+        self.lu.piv_sign = lu.piv_sign;
+        self.eta_cols.clear();
+        self.eta_rows.clear();
+        self.is_basic[..init_is_basic.len()].copy_from_slice(init_is_basic);
+        self.basis[..m].copy_from_slice(init_basis);
+        self.x_b[..m].copy_from_slice(init_x_b);
     }
 
     fn refactorize(&mut self, cols: &ColMatrix, basis: &[usize], m: usize) -> Result<()> {
@@ -607,8 +633,265 @@ fn run_simplex_phase(
     run_res
 }
 
+/// Status-only termination result from a zero-allocation Simplex phase using workspace buffers.
+enum PhaseStatus {
+    Optimal,
+    Unbounded,
+    MaxIterations,
+}
+
+/// Runs a Simplex phase completely in-place inside `ws` with zero heap allocations.
+/// On `PhaseStatus::Optimal`, `ws.basis`, `ws.x_b`, and `ws.y` hold the optimal solution.
+fn run_simplex_phase_in_place(
+    cols: &ColMatrix,
+    costs: &[f64],
+    rhs: &[f64],
+    options: LpOptions,
+    max_iters: usize,
+    preloaded_lu: bool,
+    ws: &mut SimplexWorkspace,
+) -> Result<PhaseStatus> {
+    let m = rhs.len();
+    let n = cols.ncols();
+    let c_scale = costs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let b_scale = rhs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let opt_tol = if c_scale > 0.0 {
+        options.optimality_tol * c_scale
+    } else {
+        options.optimality_tol
+    };
+    let feas_tol = if b_scale > 0.0 {
+        options.feasibility_tol * b_scale
+    } else {
+        options.feasibility_tol
+    };
+    if m == 0 {
+        for &c in costs {
+            if c < -opt_tol {
+                return Ok(PhaseStatus::Unbounded);
+            }
+        }
+        return Ok(PhaseStatus::Optimal);
+    }
+
+    let mut basis_buf = std::mem::take(&mut ws.basis);
+    let mut x_b_buf = std::mem::take(&mut ws.x_b);
+    let mut y_buf = std::mem::take(&mut ws.y);
+    let mut y_fresh_buf = std::mem::take(&mut ws.y_fresh);
+    let mut d_buf = std::mem::take(&mut ws.d);
+
+    let run_res = (|| -> Result<PhaseStatus> {
+        if !preloaded_lu {
+            ws.is_basic[..n].fill(false);
+            for &b in &basis_buf[..m] {
+                ws.is_basic[b] = true;
+            }
+            ws.refactorize(cols, &basis_buf[..m], m)?;
+            ws.ftran_into(rhs, &mut x_b_buf[..m], m)?;
+            for v in &mut x_b_buf[..m] {
+                if *v < 0.0 && *v > -feas_tol {
+                    *v = 0.0;
+                }
+            }
+        }
+        if c_scale == 0.0 {
+            y_buf[..m].fill(0.0);
+            return Ok(PhaseStatus::Optimal);
+        }
+
+        let mut iters = 0usize;
+        let mut consecutive_degenerate = 0usize;
+        let refactor_interval = options.refactor_interval.max(1);
+
+        loop {
+            if iters >= max_iters {
+                return Ok(PhaseStatus::MaxIterations);
+            }
+
+            for (i, &var_idx) in basis_buf[..m].iter().enumerate() {
+                ws.c_b[i] = costs[var_idx];
+            }
+            y_fresh_buf[..m].copy_from_slice(&ws.c_b[..m]);
+            ws.btran_into(&y_fresh_buf[..m], &mut y_buf[..m], m)?;
+
+            let use_bland = consecutive_degenerate >= options.bland_trigger;
+            let mut enter_col: Option<usize> = None;
+            let mut best_rc = -opt_tol;
+
+            for j in 0..n {
+                if ws.is_basic[j] {
+                    continue;
+                }
+                let rc = costs[j] - dot4_unrolled(&y_buf[..m], cols.col(j));
+                if use_bland {
+                    if rc < -opt_tol {
+                        enter_col = Some(j);
+                        break;
+                    }
+                } else if rc < best_rc {
+                    best_rc = rc;
+                    enter_col = Some(j);
+                }
+            }
+
+            let Some(q) = enter_col else {
+                if !ws.eta_rows.is_empty() {
+                    ws.refactorize(cols, &basis_buf[..m], m)?;
+                    ws.ftran_into(rhs, &mut x_b_buf[..m], m)?;
+                    for v in &mut x_b_buf[..m] {
+                        if *v < 0.0 && *v > -feas_tol {
+                            *v = 0.0;
+                        }
+                    }
+                    y_buf[..m].copy_from_slice(&ws.c_b[..m]);
+                    ws.btran_into(&y_buf[..m], &mut y_fresh_buf[..m], m)?;
+                    let mut still_improving = false;
+                    for j in 0..n {
+                        if ws.is_basic[j] {
+                            continue;
+                        }
+                        let rc = costs[j] - dot4_unrolled(&y_fresh_buf[..m], cols.col(j));
+                        if rc < -opt_tol {
+                            still_improving = true;
+                            break;
+                        }
+                    }
+                    if still_improving {
+                        continue;
+                    }
+                    y_buf[..m].copy_from_slice(&y_fresh_buf[..m]);
+                    return Ok(PhaseStatus::Optimal);
+                }
+
+                return Ok(PhaseStatus::Optimal);
+            };
+
+            ws.ftran_into(cols.col(q), &mut d_buf[..m], m)?;
+
+            let mut has_pos_piv = d_buf[..m].iter().any(|&di| di > options.pivot_tol);
+            if !has_pos_piv && !ws.eta_rows.is_empty() {
+                ws.refactorize(cols, &basis_buf[..m], m)?;
+                ws.ftran_into(rhs, &mut x_b_buf[..m], m)?;
+                ws.ftran_into(cols.col(q), &mut d_buf[..m], m)?;
+                has_pos_piv = d_buf[..m].iter().any(|&di| di > options.pivot_tol);
+            }
+            if !has_pos_piv {
+                return Ok(PhaseStatus::Unbounded);
+            }
+
+            let leave_row = if use_bland {
+                let mut best_row: Option<usize> = None;
+                let mut best_ratio = f64::INFINITY;
+                for i in 0..m {
+                    if d_buf[i] > options.pivot_tol {
+                        let numer = if x_b_buf[i] <= feas_tol {
+                            0.0
+                        } else {
+                            x_b_buf[i]
+                        };
+                        let ratio = numer / d_buf[i];
+                        let better = match best_row {
+                            None => true,
+                            Some(br) => {
+                                if ratio < best_ratio - 1e-12 * (1.0 + best_ratio) {
+                                    true
+                                } else if (ratio - best_ratio).abs() <= 1e-12 * (1.0 + best_ratio) {
+                                    basis_buf[i] < basis_buf[br]
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if better {
+                            best_ratio = ratio;
+                            best_row = Some(i);
+                        }
+                    }
+                }
+                best_row
+            } else {
+                let harris_eps = 0.5 * feas_tol;
+                let mut theta_max = f64::INFINITY;
+                for i in 0..m {
+                    if d_buf[i] > options.pivot_tol {
+                        let bound = (x_b_buf[i].max(0.0) + harris_eps) / d_buf[i];
+                        if bound < theta_max {
+                            theta_max = bound;
+                        }
+                    }
+                }
+                let mut best_row: Option<usize> = None;
+                let mut best_piv = 0.0_f64;
+                for i in 0..m {
+                    if d_buf[i] > options.pivot_tol {
+                        let ratio = x_b_buf[i].max(0.0) / d_buf[i];
+                        if ratio <= theta_max + 1e-14 * (1.0 + theta_max) && d_buf[i] > best_piv {
+                            best_piv = d_buf[i];
+                            best_row = Some(i);
+                        }
+                    }
+                }
+                best_row
+            };
+
+            let Some(p) = leave_row else {
+                return Ok(PhaseStatus::Unbounded);
+            };
+
+            let step = (x_b_buf[p] / d_buf[p]).max(0.0);
+            let rc_q = costs[q] - dot4_unrolled(&y_buf[..m], cols.col(q));
+            let obj_drop = step * (-rc_q).max(0.0);
+            if step <= feas_tol || obj_drop <= feas_tol * c_scale {
+                consecutive_degenerate += 1;
+            } else {
+                consecutive_degenerate = 0;
+            }
+
+            let mut neg_drift = false;
+            for i in 0..m {
+                x_b_buf[i] -= step * d_buf[i];
+                if x_b_buf[i] < -feas_tol {
+                    neg_drift = true;
+                } else if x_b_buf[i] < 0.0 {
+                    x_b_buf[i] = 0.0;
+                }
+            }
+            x_b_buf[p] = step;
+
+            let old_var = basis_buf[p];
+            ws.is_basic[old_var] = false;
+            basis_buf[p] = q;
+            ws.is_basic[q] = true;
+            iters += 1;
+
+            let need_refactor = ws.eta_rows.len() + 1 >= refactor_interval
+                || d_buf[p].abs() < 1e-5
+                || neg_drift
+                || consecutive_degenerate == options.bland_trigger;
+            if need_refactor {
+                ws.refactorize(cols, &basis_buf[..m], m)?;
+                ws.ftran_into(rhs, &mut x_b_buf[..m], m)?;
+                for v in &mut x_b_buf[..m] {
+                    if *v < 0.0 && *v > -feas_tol {
+                        *v = 0.0;
+                    }
+                }
+            } else {
+                ws.push_eta(p, &d_buf[..m]);
+            }
+        }
+    })();
+
+    ws.basis = basis_buf;
+    ws.x_b = x_b_buf;
+    ws.y = y_buf;
+    ws.y_fresh = y_fresh_buf;
+    ws.d = d_buf;
+    run_res
+}
+
 /// Pre-standardized equality LP $\{x \ge 0 : A x = b\}$ with cached Phase-I feasible basis
-/// for zero-allocation repeated Phase-II solves under varying objective vectors (HonestDiD ARP).
+/// and pre-factorized initial basis LU for zero-allocation repeated Phase-II solves (HonestDiD ARP).
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedNonNegEqLp {
     n_vars: usize,
@@ -616,17 +899,12 @@ pub(crate) struct PreparedNonNegEqLp {
     act_cols: ColMatrix,
     act_rhs: Vec<f64>,
     phase2_basis: Vec<usize>,
+    init_is_basic: Vec<bool>,
+    init_b_mat: Matrix,
+    init_lu: LuDecomposition,
+    init_x_b: Vec<f64>,
     phase1_iters: usize,
     options: LpOptions,
-}
-
-/// Lightweight output of a prepared Phase-II Simplex solve (zero allocation on hot path when only objective/status needed).
-#[derive(Debug, Clone)]
-pub(crate) struct PreparedLpOutcome {
-    pub status: LpStatus,
-    pub objective: f64,
-    pub primal: Vec<f64>,
-    pub basis: Vec<usize>,
 }
 
 impl PreparedNonNegEqLp {
@@ -649,6 +927,16 @@ impl PreparedNonNegEqLp {
                 dst[i] = constraints.get(i, j).unwrap_or(0.0);
             }
         }
+        let mut global_max = 0.0_f64;
+        for r in 0..m_std {
+            for j in 0..n_real {
+                let a = cols.col(j)[r].abs();
+                if a > global_max {
+                    global_max = a;
+                }
+            }
+        }
+        let min_scale_row = 1e-14 * global_max;
         for r in 0..m_std {
             if b_std[r] < 0.0 {
                 b_std[r] = -b_std[r];
@@ -656,7 +944,8 @@ impl PreparedNonNegEqLp {
                     cols.col_mut(j)[r] = -cols.col(j)[r];
                 }
             }
-            // Row infinity-norm equilibration keeps mixed-scale equality bases well-conditioned.
+            // Row infinity-norm equilibration keeps mixed-scale equality bases well-conditioned,
+            // while skipping pure-roundoff rows (<= 1e-14 * global_max).
             let mut row_max = 0.0_f64;
             for j in 0..n_real {
                 let a = cols.col(j)[r].abs();
@@ -664,7 +953,7 @@ impl PreparedNonNegEqLp {
                     row_max = a;
                 }
             }
-            if row_max > 0.0 {
+            if row_max > min_scale_row {
                 let inv = 1.0 / row_max;
                 b_std[r] *= inv;
                 for j in 0..n_real {
@@ -680,6 +969,10 @@ impl PreparedNonNegEqLp {
                 act_cols: cols,
                 act_rhs: Vec::new(),
                 phase2_basis: Vec::new(),
+                init_is_basic: vec![false; n_real],
+                init_b_mat: Matrix::zeros(0, 0),
+                init_lu: LuDecomposition::new_buffer(1),
+                init_x_b: Vec::new(),
                 phase1_iters: 0,
                 options,
             });
@@ -711,6 +1004,10 @@ impl PreparedNonNegEqLp {
                 act_cols: ColMatrix::with_capacity(0, 0),
                 act_rhs: Vec::new(),
                 phase2_basis: Vec::new(),
+                init_is_basic: Vec::new(),
+                init_b_mat: Matrix::zeros(0, 0),
+                init_lu: LuDecomposition::new_buffer(1),
+                init_x_b: Vec::new(),
                 phase1_iters: 0,
                 options,
             }),
@@ -739,6 +1036,10 @@ impl PreparedNonNegEqLp {
                         act_cols: ColMatrix::with_capacity(0, 0),
                         act_rhs: Vec::new(),
                         phase2_basis: Vec::new(),
+                        init_is_basic: Vec::new(),
+                        init_b_mat: Matrix::zeros(0, 0),
+                        init_lu: LuDecomposition::new_buffer(1),
+                        init_x_b: Vec::new(),
                         phase1_iters: iterations,
                         options,
                     });
@@ -812,6 +1113,37 @@ impl PreparedNonNegEqLp {
                     cols.extract_rows(&active_rows)
                 };
                 let act_rhs: Vec<f64> = active_rows.iter().map(|&r| b_std[r]).collect();
+                let m_act = active_rows.len();
+                let mut init_is_basic = vec![false; n_real];
+                for &v in &phase2_basis {
+                    init_is_basic[v] = true;
+                }
+                let mut init_b_mat = Matrix::zeros(m_act, m_act);
+                let mut init_lu = LuDecomposition::new_buffer(m_act.max(1));
+                let mut init_x_b = vec![0.0_f64; m_act];
+                if m_act > 0 {
+                    let b_slice = init_b_mat.as_mut_slice();
+                    for (col_pos, &var_idx) in phase2_basis.iter().enumerate() {
+                        let col = act_cols.col(var_idx);
+                        for row in 0..m_act {
+                            b_slice[row * m_act + col_pos] = col[row];
+                        }
+                    }
+                    init_lu.factorize_into(&init_b_mat)?;
+                    let mut lu_ws = LuWorkspace::with_capacity(m_act);
+                    init_lu.solve_refined_into(&init_b_mat, &act_rhs, &mut init_x_b, &mut lu_ws)?;
+                    let b_scale = act_rhs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                    let feas_tol = if b_scale > 0.0 {
+                        options.feasibility_tol * b_scale
+                    } else {
+                        options.feasibility_tol
+                    };
+                    for v in &mut init_x_b {
+                        if *v < 0.0 && *v > -feas_tol {
+                            *v = 0.0;
+                        }
+                    }
+                }
 
                 Ok(Self {
                     n_vars: n_real,
@@ -819,6 +1151,10 @@ impl PreparedNonNegEqLp {
                     act_cols,
                     act_rhs,
                     phase2_basis,
+                    init_is_basic,
+                    init_b_mat,
+                    init_lu,
+                    init_x_b,
                     phase1_iters: iterations,
                     options,
                 })
@@ -834,7 +1170,8 @@ impl PreparedNonNegEqLp {
         )
     }
 
-    /// Solves only the optimal objective value (and status) using `ws` with zero primal allocation.
+    /// Solves only the optimal objective value (and status) using the cached initial LU and `ws`
+    /// with ZERO heap allocations (fast path for Hybrid ARP Monte Carlo draws).
     pub(crate) fn solve_objective_only(
         &self,
         costs: &[f64],
@@ -843,82 +1180,102 @@ impl PreparedNonNegEqLp {
         if self.is_infeasible {
             return Ok((LpStatus::Infeasible, f64::NAN));
         }
+        let m = self.act_rhs.len();
+        ws.ensure_dims(m, self.n_vars);
+        let preloaded = if m > 0 {
+            ws.load_cached_basis(
+                &self.init_b_mat,
+                &self.init_lu,
+                &self.init_is_basic,
+                &self.phase2_basis,
+                &self.init_x_b,
+            );
+            true
+        } else {
+            false
+        };
         let rem = self
             .options
             .max_iterations
             .saturating_sub(self.phase1_iters);
-        match run_simplex_phase(
+        match run_simplex_phase_in_place(
             &self.act_cols,
             costs,
             &self.act_rhs,
-            self.phase2_basis.clone(),
             self.options,
             rem,
+            preloaded,
             ws,
         )? {
-            PhaseOutcome::Unbounded { .. } => Ok((LpStatus::Unbounded, f64::NEG_INFINITY)),
-            PhaseOutcome::MaxIterations { .. } => Ok((LpStatus::MaxIterations, f64::NAN)),
-            PhaseOutcome::Optimal { basis, x_b, .. } => {
+            PhaseStatus::Unbounded => Ok((LpStatus::Unbounded, f64::NEG_INFINITY)),
+            PhaseStatus::MaxIterations => Ok((LpStatus::MaxIterations, f64::NAN)),
+            PhaseStatus::Optimal => {
                 let mut obj = 0.0_f64;
-                for (pos, &var_idx) in basis.iter().enumerate() {
-                    obj += costs[var_idx] * x_b[pos].max(0.0);
+                for (pos, &var_idx) in ws.basis[..m].iter().enumerate() {
+                    obj += costs[var_idx] * ws.x_b[pos].max(0.0);
                 }
                 Ok((LpStatus::Optimal, obj))
             }
         }
     }
 
-    /// Solves Phase II returning primal vector, basis, and objective.
-    pub(crate) fn solve_full(
+    /// Solves Phase II into caller-owned `primal_out` and `basis_out` using cached initial LU
+    /// with ZERO heap allocations.
+    pub(crate) fn solve_full_into(
         &self,
         costs: &[f64],
         ws: &mut SimplexWorkspace,
-    ) -> Result<PreparedLpOutcome> {
+        primal_out: &mut [f64],
+        basis_out: &mut Vec<usize>,
+    ) -> Result<(LpStatus, f64)> {
         if self.is_infeasible {
-            return Ok(PreparedLpOutcome {
-                status: LpStatus::Infeasible,
-                objective: f64::NAN,
-                primal: Vec::new(),
-                basis: Vec::new(),
-            });
+            basis_out.clear();
+            return Ok((LpStatus::Infeasible, f64::NAN));
         }
+        let m = self.act_rhs.len();
+        ws.ensure_dims(m, self.n_vars);
+        let preloaded = if m > 0 {
+            ws.load_cached_basis(
+                &self.init_b_mat,
+                &self.init_lu,
+                &self.init_is_basic,
+                &self.phase2_basis,
+                &self.init_x_b,
+            );
+            true
+        } else {
+            false
+        };
         let rem = self
             .options
             .max_iterations
             .saturating_sub(self.phase1_iters);
-        match run_simplex_phase(
+        match run_simplex_phase_in_place(
             &self.act_cols,
             costs,
             &self.act_rhs,
-            self.phase2_basis.clone(),
             self.options,
             rem,
+            preloaded,
             ws,
         )? {
-            PhaseOutcome::Unbounded { .. } => Ok(PreparedLpOutcome {
-                status: LpStatus::Unbounded,
-                objective: f64::NEG_INFINITY,
-                primal: Vec::new(),
-                basis: Vec::new(),
-            }),
-            PhaseOutcome::MaxIterations { .. } => Ok(PreparedLpOutcome {
-                status: LpStatus::MaxIterations,
-                objective: f64::NAN,
-                primal: Vec::new(),
-                basis: Vec::new(),
-            }),
-            PhaseOutcome::Optimal { basis, x_b, .. } => {
-                let mut primal = vec![0.0_f64; self.n_vars];
-                for (pos, &var_idx) in basis.iter().enumerate() {
-                    primal[var_idx] = x_b[pos].max(0.0);
+            PhaseStatus::Unbounded => {
+                basis_out.clear();
+                Ok((LpStatus::Unbounded, f64::NEG_INFINITY))
+            }
+            PhaseStatus::MaxIterations => {
+                basis_out.clear();
+                Ok((LpStatus::MaxIterations, f64::NAN))
+            }
+            PhaseStatus::Optimal => {
+                primal_out[..self.n_vars].fill(0.0);
+                for (pos, &var_idx) in ws.basis[..m].iter().enumerate() {
+                    primal_out[var_idx] = ws.x_b[pos].max(0.0);
                 }
-                let objective = dot4_unrolled(costs, &primal);
-                Ok(PreparedLpOutcome {
-                    status: LpStatus::Optimal,
-                    objective,
-                    primal,
-                    basis,
-                })
+                basis_out.clear();
+                basis_out.extend_from_slice(&ws.basis[..m]);
+                let objective = dot4_unrolled(costs, &primal_out[..self.n_vars]);
+                Ok((LpStatus::Optimal, objective))
             }
         }
     }
@@ -1079,7 +1436,18 @@ pub fn solve_lp(problem: &LpProblem, options: LpOptions) -> Result<LpSolution> {
 
     // Row infinity-norm equilibration on original constraint rows BEFORE adding unit slacks,
     // preventing tiny-coefficient rows from triggering false Unbounded via pivot_tol.
+    // Skip pure-roundoff rows (<= 1e-14 * global_max) so numerical zeros are never magnified to O(1).
     let n_structural = cols.ncols();
+    let mut global_max = 0.0_f64;
+    for r in 0..m_orig {
+        for j in 0..n_structural {
+            let a = cols.col(j)[r].abs();
+            if a > global_max {
+                global_max = a;
+            }
+        }
+    }
+    let min_scale_row = 1e-14 * global_max;
     let mut row_scale = vec![1.0_f64; m_std];
     for r in 0..m_orig {
         let mut row_max = 0.0_f64;
@@ -1089,7 +1457,7 @@ pub fn solve_lp(problem: &LpProblem, options: LpOptions) -> Result<LpSolution> {
                 row_max = a;
             }
         }
-        if row_max > 0.0 {
+        if row_max > min_scale_row {
             let inv = 1.0 / row_max;
             row_scale[r] = inv;
             b_std[r] *= inv;

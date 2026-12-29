@@ -10,17 +10,17 @@
 
 ## Why Pure Base Rust
 
-Modern applied microeconomics pipelines typically stitch together Stata/R/Python wrappers, native BLAS/LAPACK shared libraries, external LP solvers (HiGHS/GLPK/MOSEK), and C++ extensions. That stack introduces solver version drift, ABI friction, slow interpreter-bound LP loops, and non-reproducible bootstrap RNG streams.
+Modern applied microeconomics and empirical finance pipelines typically stitch together Stata/R/Python wrappers, native BLAS/LAPACK shared libraries, external LP solvers (HiGHS/GLPK/MOSEK), and C++ extensions. That stack introduces solver version drift, ABI friction, interpreter-bound LP and bootstrap loops, and non-reproducible parallel RNG streams.
 
-- **Zero external dependencies:** `crates/didimp-core/Cargo.toml` has an empty `[dependencies]` section. `crates/didimp-cli/Cargo.toml` depends solely on `didimp-core` (custom zero-dependency CLI parser, RFC-4180 CSV reader/writer, JSON serializer, linear algebra, special functions, PRNG, and two-phase Simplex LP—all in Rust `std`).
-- **Safety and numerical discipline:** `#![forbid(unsafe_code)]`, zero `unwrap()`/`expect()` calls in library code (all fallible paths return `Result<T, DidimpError>`), Neumaier compensated summation, Welford variance updates, column-pivoted QR, log-space truncated normal CDFs, and Bland anti-cycling with periodic LU basis refactorization in Simplex.
+- **Zero external dependencies:** [`crates/didimp-core/Cargo.toml`](crates/didimp-core/Cargo.toml) has an empty `[dependencies]` section. [`crates/didimp-cli/Cargo.toml`](crates/didimp-cli/Cargo.toml) depends solely on `didimp-core` (custom zero-dependency CLI parser, RFC-4180 CSV reader/writer, JSON serializer, linear algebra, special functions, PRNG, and two-phase Simplex LP—all in Rust `std`).
+- **Safety and numerical discipline:** `#![forbid(unsafe_code)]`, zero `unwrap()`/`expect()` calls in library code (all fallible paths return `Result<T, DidimpError>`), Neumaier compensated summation, Welford variance updates, column-pivoted Householder QR, log-space truncated normal CDFs, and Bland anti-cycling with periodic LU basis refactorization in Simplex.
 - **Reproducible parallelism:** Multi-core execution uses `std::thread::scope` with counter-keyed `SplitMix64` / `Xoshiro256StarStar` substreams, yielding bit-for-bit identical output regardless of thread count or CPU architecture.
 
 ---
 
 ## Live Measured Benchmarks
 
-All timings and parity checks below come directly from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T10:17:23Z`) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json).
+All timings and cross-engine figures below come directly from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T17:23:54Z`, `primary_host: ms5`) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json).
 
 **Benchmark workload (`benchmarks/data/scale.csv`):** Balanced staggered panel of $N = 2{,}000$ units $\times$ $T = 20$ years (`2006–2025`, $M = 40{,}000$ rows, $G = 50$ clusters, 8 adoption cohorts anchored to KFF Medicaid expansion timing and calibrated to real CMS Medicaid SDUD `cms_medicaid_sdud_real.csv` log-reimbursement scale; see [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md)). Each run executes all three estimators end-to-end (Sun–Abraham IW event study, dCDH $\text{DID}_M$/$\text{DID}_\ell$ with 200 cluster bootstrap replicates, and HonestDiD $\Delta^{\text{SD}}$ FLCI + $\Delta^{\text{RM}}$ Hybrid ARP + breakdowns) across 1 cold run and 3 warm runs.
 
@@ -28,47 +28,66 @@ All timings and parity checks below come directly from [`benchmarks/results.json
 
 | Host | Threads (Rust) | Rust Cold (ms) | Rust Median (ms) | Rust CSV Load (ms) | Reference Engine | Ref Median (ms) | Same-Host Speedup |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
-| `ms5` (Apple M5 Max) | 18 | 106.61 | **93.37** | 22.30 | Python 3.12.14 (`NumPy 2.6.0 / SciPy 1.18.1 / Pandas 3.1.2 / statsmodels 0.15.0`, peak RSS 673.70 MB) | 6,894.53 | **73.84x** |
-| `m4` (Apple Silicon M4) | 10 | 136.38 | **132.12** | 21.83 | Python 3.12.13 (same stack, peak RSS 650.27 MB) | 8,618.47 | **65.23x** |
-| `m5` (Apple Silicon M5) | 10 | 127.77 | **122.33** | 22.08 | R 4.6.2 (`fixest 0.14.2`, `data.table 1.18.6.1`, load 6.00 ms) | 1,089.00 | **8.90x** |
-| `mm4` (Apple Mac Mini M4) | 10 | 181.56 | **175.92** | 45.99 | StataNow 19.5 SE (load 114.00 ms) | 2,544.00 | **14.46x** |
-| `b1` (Linux x86_64) | — | — | *Skipped* | — | — | — | *`null` in `results.json`* |
+| `ms5` | 18 | 25.32 | **22.61** | 26.50 | Python 3.12.14 (`NumPy 2.6.0 / SciPy 1.18.1 / Pandas 3.1.2 / statsmodels 0.15.0`, load 11.18 ms, peak RSS 673.09 MB) | 6,819.18 | **301.64x** |
+| `m4` | 10 | 32.09 | **30.80** | 24.32 | Python 3.12.13 (`NumPy 2.6.0 / SciPy 1.18.1 / Pandas 3.1.2 / statsmodels 0.15.0`, load 14.31 ms, peak RSS 650.39 MB) | 8,617.47 | **279.81x** |
+| `m5` | 10 | 30.73 | **27.08** | 29.73 | R 4.6.2 (`fixest 0.14.2`, `data.table 1.18.6.1`, load 6.00 ms) | 1,096.00 | **40.47x** |
+| `mm4` | 10 | 44.06 | **48.63** | 28.42 | StataNow 19.5 SE (load 135.00 ms) | 3,096.00 | **63.67x** |
+| `b1` | — | — | *Skipped* | — | — | — | *`null` in `results.json`* |
 
-*Note:* Python cold runs were `6,999.14 ms` (`ms5`) and `8,603.21 ms` (`m4`). On `scale.csv`, warm run ranges for Rust were `93.15–98.32 ms` (`ms5`), `120.60–126.44 ms` (`m5`), `129.62–133.32 ms` (`m4`), and `173.35–178.96 ms` (`mm4`).
+*Notes:* Python cold runs were `6,802.56 ms` (`ms5`) and `8,633.88 ms` (`m4`). On `scale.csv`, warm run ranges for Rust were `22.57–22.63 ms` (`ms5`), `26.85–27.52 ms` (`m5`), `30.45–30.96 ms` (`m4`), and `46.91–53.12 ms` (`mm4`). R warm runs were `[1,125, 1,080, 1,096] ms` and StataNow warm runs were `[3,079, 3,096, 3,225] ms`.
 
 ### Per-Estimator Component Breakdown (`scale.csv`, warm median ms & same-host speedup)
 
-| Estimator | `ms5`: Rust vs Python 3.12 | `m4`: Rust vs Python 3.12 | `m5`: Rust vs R 4.6.2 | `mm4`: Rust vs StataNow 19.5 SE |
+| Estimator | `ms5`: Rust vs Python 3.12.14 | `m4`: Rust vs Python 3.12.13 | `m5`: Rust vs R 4.6.2 | `mm4`: Rust vs StataNow 19.5 SE |
 | --- | --- | --- | --- | --- |
-| **Sun & Abraham (2021)** | 72.06 vs 128.85 (**1.79x**) | 101.58 vs 162.81 (**1.60x**) | 93.20 vs 184.00 (**1.97x**) | 133.26 vs 2,129.00 (**15.98x**) |
-| **dCDH $\text{DID}_M$/$\text{DID}_\ell$ (200 boot)** | 5.09 vs 28.18 (**5.54x**) | 8.11 vs 32.45 (**4.00x**) | 7.14 vs 36.00 (**5.04x**) | 11.07 vs 64.00 (**5.78x**) |
-| **HonestDiD ($\Delta^{\text{SD}}$ + $\Delta^{\text{RM}}$)** | 16.23 vs 6,743.06 (**415.47x**) | 22.60 vs 8,418.17 (**372.54x**) | 21.48 vs 854.00 (**39.75x**) | 30.68 vs 351.00 (**11.44x**) |
+| **Sun & Abraham (2021)** | 3.21 vs 125.92 (**39.20x**) | 3.82 vs 163.43 (**42.82x**) | 3.43 vs 186.00 (**54.28x**) | 8.48 vs 2,633.00 (**310.34x**) |
+| **dCDH $\text{DID}_M$/$\text{DID}_\ell$ (200 boot)** | 4.18 vs 26.92 (**6.44x**) | 4.85 vs 32.35 (**6.67x**) | 4.44 vs 36.00 (**8.10x**) | 5.54 vs 75.00 (**13.53x**) |
+| **HonestDiD ($\Delta^{\text{SD}}$ + $\Delta^{\text{RM}}$)** | 15.20 vs 6,665.86 (**438.54x**) | 22.10 vs 8,419.41 (**381.02x**) | 19.26 vs 860.00 (**44.66x**) | 37.33 vs 394.00 (**10.55x**) |
+
+### Single-Core vs. Multi-Core Rust Scaling (`scale.csv`, `threads_scaling` in `results.json`)
+
+| Host | 1-Thread Total (ms) | SA / dCDH / HonestDiD (1T ms) | Max Threads | Multi-Thread Total (ms) | Scaling Speedup |
+| --- | ---: | :---: | ---: | ---: | ---: |
+| `ms5` | 61.00 | `3.34 / 4.57 / 53.08` | 18 | 22.61 | **2.70x** |
+| `m5` | 60.49 | `3.33 / 4.48 / 52.75` | 10 | 27.08 | **2.23x** |
+| `m4` | 67.17 | `3.52 / 4.92 / 58.76` | 10 | 30.80 | **2.18x** |
+| `mm4` | 80.55 | `3.95 / 5.49 / 70.84` | 10 | 48.63 | **1.66x** |
 
 ### Parity Dataset Timings (`parity.csv`, $N = 200, T = 10, M = 2{,}000$)
 
-| Engine | Host | Recorded Elapsed / Median (ms) | Notes |
+| Engine | Host | Recorded Elapsed / Median (ms) | Component Breakdown / Notes |
 | --- | --- | ---: | --- |
-| `rust_parity` (18T) | `ms5` | **33.42** | Full 4-variant Sun–Abraham + dCDH + HonestDiD + Conditional ARP |
-| Python 3.12.14 | `ms5` | 7,031.91 | Full parity suite (`sun_abraham`: 2.32 ms, `dcdh`: 3.09 ms, `honest_did`: 7,026.52 ms) |
-| Python 3.12.13 | `m4` | 8,883.85 | Full parity suite (`sun_abraham`: 2.78 ms, `dcdh`: 3.92 ms, `honest_did`: 8,877.17 ms) |
-| R 4.6.2 | `m5` | 1,099.00 | `sun_abraham`: 13.00 ms, `dcdh`: 5.00 ms, `honest_did`: 1,081.00 ms |
-| StataNow 19.5 SE | `mm4` | 497.00 | `sun_abraham`: 11.00 ms, `dcdh`: 6.00 ms, `honest_did`: 480.00 ms |
+| `rust_parity` (`parity` cmd, 18T) | `ms5` | **57.50** | Full 4-variant Sun–Abraham + dCDH + HonestDiD + Conditional ARP |
+| `didimp bench` (`parity_summary.json`, 18T) | `ms5` | **17.00** | Cold: `18.30 ms`; `408.83x` faster than Python (`6,950.12 ms`) |
+| Python 3.12.14 | `ms5` | 6,950.12 | `sun_abraham`: 2.34 ms, `dcdh`: 3.09 ms, `honest_did`: 6,944.59 ms |
+| Python 3.12.13 | `m4` | 8,917.65 | `sun_abraham`: 2.71 ms, `dcdh`: 3.84 ms, `honest_did`: 8,911.03 ms |
+| R 4.6.2 (`fixest 0.14.2`) | `m5` | 1,098.00 | `sun_abraham`: 14.00 ms, `dcdh`: 5.00 ms, `honest_did`: 1,079.00 ms |
+| StataNow 19.5 SE | `mm4` | 528.00 | `sun_abraham`: 11.00 ms, `dcdh`: 6.00 ms, `honest_did`: 511.00 ms |
 
 ### Cross-Host Bit-for-Bit Determinism (`scale.csv` `key_estimates`)
 
 Across all four active Rust hosts (`rust_ms5` @ 18T, `rust_m5` @ 10T, `rust_m4` @ 10T, `rust_mm4` @ 10T), `max_abs_diff = 0.000e+00` across all 8 headline estimates:
 
-- `sun_abraham_att_overall` = `0.709746910945142` (`SE` = `0.016384037759548838`)
+- `sun_abraham_att_overall` = `0.7097469109451269` (`SE` = `0.01638403775955013`)
 - `dcdh_did_m` = `0.44522126683891633` (`SE_analytical` = `0.02494506024990474`, `SE_bootstrap` = `0.024636541697502193`)
-- `honest_did_original_estimate` = `0.44653911664509177`
-- `honest_did_sd_id_breakdown` = `0.43828742374284274`
-- `honest_did_rm_id_breakdown` = `27.771109107730442`
+- `honest_did_original_estimate` = `0.44653911664507795`
+- `honest_did_sd_id_breakdown` = `0.4382874237428291`
+- `honest_did_rm_id_breakdown` = `27.771109107753727`
+
+---
+
+## Real Public-Data Empirical Validation
+
+Alongside the parity and scale benchmarks, `didimp-rs` is validated directly on federal public microdata in [`examples/real_data_analysis.py`](examples/real_data_analysis.py) and [`docs/EMPIRICAL_RESULTS.md`](docs/EMPIRICAL_RESULTS.md) using the FDIC Summary of Deposits (`fdic_sod_hhi_real.csv`, `20,000` raw rows, balanced across `N = 3,091` U.S. counties $\times$ `T = 6` years `2020–2025` = `18,546` observations, clustered across `G = 50` state clusters):
+
+- **Design 1 (Staggered Absorbing Bank Exit, `977` treated vs `2,114` never-treated counties):** Sun–Abraham overall ATT on `log(deposits_per_branch)` is `+0.0538` (`+5.53%`, plug-in SE `0.0076`, Prop. 6 full-IF SE `0.0078`, $t = +7.07$), decomposing to `-8.02%` total deposits minus `-12.84%` branches (exact identity residual `1.26e-15`). HonestDiD breakdown values at $e = 0$ are $M^*_{\text{CI}} = 0.0331$ ($\Delta^{\text{SD}}$) and $\bar{M}^*_{\text{CI}} = 1.9192$ ($\Delta^{\text{RM}}$).
+- **Design 2 (Non-Staggered Reversible DOJ/FTC `HHI >= 2500` Switching):** `didimp` detects non-staggered reversals (`sunab` guard triggers `applicable = false`) and routes directly to dCDH, yielding $\widehat{\text{DID}}_M = +0.0736$ (analytical SE `0.0143`, bootstrap SE `0.0124`, `448` county-year switchers).
 
 ---
 
 ## Mathematical Formulation & Implemented Estimators
 
-Full derivations, edge cases, complexity bounds, and solver details are documented in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
+Full derivations, edge cases, complexity bounds, and solver details are documented in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md) (and an applied walkthrough is in [`docs/PHD_GUIDE.md`](docs/PHD_GUIDE.md)).
 
 ### 1. Sun & Abraham (2021, *Journal of Econometrics*) — IW Event-Study Estimator
 
@@ -256,59 +275,61 @@ fn run(csv_path: &Path) -> Result<()> {
 }
 ```
 
+A complete end-to-end Rust replication script covering ACA Medicaid expansion, non-staggered reversals, and HonestDiD breakdown curves can also be run via `cargo run --release --example phd_replication`.
+
 ---
 
 ## Numerical Parity & Verification
 
-Target deterministic parity tolerance is **`1e-9`**. Values below are measured directly against independent implementations in [`benchmarks/results.json`](benchmarks/results.json) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json).
+Target deterministic parity tolerance is **`1e-9`**. All checks below are measured against independent reference implementations in [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) and [`benchmarks/results.json`](benchmarks/results.json) (`overall_pass: true`, **0 failures** across all deterministic checks).
 
-### Deterministic Parity vs Python, R, and StataNow (`parity.csv` unless noted)
+### Deterministic Multi-Dataset Parity (`benchmarks/parity_summary.json`, `tol = 1e-9`)
 
-| Check Group | vs Python 3.12 (`ms5`) | vs R 4.6.2 (`m5`) | vs StataNow 19.5 SE (`mm4`) | Status (`tol = 1e-9`) |
+| Estimator Suite | vs Python 3.12.14 (`ms5`) | vs StataNow 19.5 SE (`mm4`) | Status |
+| --- | ---: | ---: | --- |
+| **Sun & Abraham (4 variants, `parity` + `scale`)** | `1.318e-11` (`5,840` checks, `0` fail) | `2.546e-11` (`5,840` checks, `0` fail) | **PASS** |
+| **dCDH $\text{DID}_M$, $\text{DID}_\ell$, placebos, IF SEs, Wald** | `1.776e-15` (`321` checks, `0` fail) | `1.332e-15` (`214` checks, `0` fail) | **PASS** |
+| **HonestDiD ($\Delta^{\text{SD}}$, FLCI, $\Delta^{\text{RM}}$, Cond. ARP, breakdowns)** | `3.493e-11` (`359` checks, `0` fail) | `1.513e-10` (`234` checks, `0` fail) | **PASS** |
+
+*Worst-case keys in `benchmarks/parity_summary.json`:* `scale.sun_abraham.plug_in_asymptotic.es[10].t_stat` (Sun–Abraham), `scale.dcdh.joint_placebo_test.statistic` (dCDH), and `scale.honest_did.relative_magnitude_rm.breakdown.id` (HonestDiD).
+
+### `parity.csv` Cross-Engine Check (`benchmarks/results.json`: `rust_parity` vs Python, R 4.6.2, StataNow 19.5 SE)
+
+| Check Group (`parity.csv`) | vs Python 3.12.14 (`ms5`) | vs R 4.6.2 (`m5`) | vs StataNow 19.5 SE (`mm4`) | Status |
 | --- | ---: | ---: | ---: | --- |
-| **Sun & Abraham (4 variants, 1,168 checks)** | `2.593e-13` | `1.884e-11` | `7.638e-13` | **PASS** |
-| **Sun & Abraham (multi-dataset summary, 5,840 checks)** | `1.131e-11` | — | `2.733e-11` | **PASS** |
-| **dCDH $\text{DID}_M$, $\text{DID}_\ell$, placebos, IF SEs, Wald** | `5.551e-17` (321-check all-data: `1.776e-15`) | `1.665e-16` | `1.110e-16` (214-check all-data: `1.332e-15`) | **PASS** |
-| **HonestDiD $\Delta^{\text{SD}}(M)$ identified sets** | `1.443e-15` | `2.559e-13` | `9.326e-15` | **PASS** |
-| **HonestDiD $\Delta^{\text{SD}}(M)$ FLCI CIs** | `3.442e-15` | `2.869e-13` | `1.021e-14` | **PASS** |
-| **HonestDiD $\Delta^{\text{SD}}$ breakdowns ($M^*_{\text{ID}}$ / $M^*_{\text{CI}}$)** | `1.042e-12` / `2.374e-12` | `4.507e-13` / `5.490e-14` | `1.042e-12` / `2.374e-12` | **PASS** |
-| **HonestDiD $\Delta^{\text{RM}}(\bar{M})$ identified sets** | `3.719e-15` | `9.737e-13` | `4.152e-14` | **PASS** |
-| **HonestDiD $\Delta^{\text{RM}}$ breakdown ($\bar{M}^*_{\text{ID}} = 55.1959$)** | `2.328e-11` | `2.804e-09`\* | `2.328e-11` | **PASS**\* |
-| **Pure Conditional ARP under $\Delta^{\text{RM}}$ (`conditional_arp_rm`)** | `0.6047` | `0.6047` | `0.6047` | **FAIL (known issue)** |
+| **Sun & Abraham (4 variants, 384 scalar checks)** | — *(covered in 5,840-check sweep above)* | `1.844e-11` | `1.361e-12` | **PASS** |
+| **dCDH scalar & horizon checks (22 checks)** | `5.551e-17` | `1.665e-16` | `1.110e-16` | **PASS** |
+| **HonestDiD ($\Delta^{\text{SD}}$, $\Delta^{\text{RM}}$, Cond. ARP, breakdowns; 35 checks)** | `2.328e-11` | `2.758e-09`\* | `2.328e-11` | **PASS**\* |
 
-\*On `parity.csv`, $\Delta^{\text{RM}}$ breakdown $\bar{M}^*_{\text{ID}}$ differs from R 4.6.2 by `2.804e-09` (`9.262e-10` on `scale.csv`) due to tiny upstream `fixest` precision differences propagating into the large breakdown scalar (`55.1959`).
+\*On `parity.csv`, `relative_magnitude_rm.breakdown.identified_set_breakdown` differs from R 4.6.2 by `2.758e-09` because tiny upstream `fixest` precision differences propagate into the large breakdown scalar (`55.1959`). All $\Delta^{\text{SD}}$ and $\Delta^{\text{RM}}$ identified sets, FLCI intervals, and Conditional ARP intervals at $\bar{M} \in \{0.5, 1.0\}$ match Python, R, and StataNow well within `1e-9` (e.g., Conditional ARP at $\bar{M} = 0.5$: Rust `[0.3919191649665694, 0.5203683991639776]` vs R `[0.39191916496619805, 0.5203683991635477]`, Python `[0.39191916496658064, 0.5203683991639894]`, and StataNow `[0.3919191649665892, 0.5203683991640022]`).
 
 **Monte Carlo estimators (separate RNG streams, not bit-for-bit comparable):**
-- **dCDH 200-rep cluster bootstrap SE** relative difference vs Python: `5.45%` (`parity.csv`), `6.42%` (`scale.csv`), `3.65%` (`parity_switching.csv`).
-- **HonestDiD $\Delta^{\text{RM}}$ Hybrid ARP CI** (500 MC draws): `max_abs_diff = 2.147e-02` vs Python (`2.240e-02` vs R, `2.278e-02` vs StataNow) at $\bar{M} = 0.5$, and `<= 1.303e-03` at $\bar{M} \in \{0, 1, 1.5, 2\}$.
-
-**Known parity exception (`overall_pass: false` in `benchmarks/parity_summary.json`):**
-All 8 failures vs Python (and 4 vs StataNow) occur exclusively in **pure Conditional ARP** under $\Delta^{\text{RM}}(\bar{M})$ (`parity.csv` and `parity_switching.csv` at $\bar{M} \in \{0.5, 1.0\}$). The worst case is `parity.csv` at $\bar{M} = 0.5$: Rust returns `[0.173221, 1.125104]` versus `[0.391919, 0.520368]` in Python, R, and StataNow (`max_abs_diff = 0.6047`). See *Honest Limitations* below.
+- **dCDH 200-rep cluster bootstrap SE** relative difference vs Python (`benchmarks/parity_summary.json`): `5.445%` (`parity.csv`), `6.421%` (`scale.csv`), `3.645%` (`parity_switching.csv`).
+- **HonestDiD $\Delta^{\text{RM}}$ Hybrid ARP CI** (500 MC draws): max endpoint difference vs Python (`benchmarks/parity_summary.json`) is `1.014e-03` on `parity.csv` ($\bar{M} = 0.5$) and `1.303e-03` ($\bar{M} = 2.0$), and `8.00e-04` on `parity_switching.csv`.
 
 ### Running Verification Locally
 
 All CI checks are 100% local (zero `.github/workflows` files):
 
 ```bash
-# Run all 4 local CI gates: no-workflows check, cargo fmt, clippy -D warnings, release tests (65 tests)
+# Run all 4 local CI gates: no-workflows check, cargo fmt, clippy -D warnings, release tests (66 tests)
 bash scripts/verify.sh
 
-# Regenerate deterministic datasets and run Rust vs Python parity check
+# Regenerate deterministic datasets and run Rust vs Python/Stata parity check
 python3 benchmarks/generate_data.py && python3 benchmarks/compare_parity.py
 ```
 
-The release test suite contains **65 passing tests**: 23 unit tests in `didimp-core`, 34 integration tests in `didimp-core/tests/integration_tests.rs`, and 8 CLI tests in `didimp-cli/tests/cli_tests.rs`.
+The release test suite contains **66 passing tests**: 24 unit tests in `didimp-core`, 34 integration tests in `didimp-core/tests/integration_tests.rs`, and 8 CLI tests in `didimp-cli/tests/cli_tests.rs`.
 
 ---
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most vs. where BLAS narrows the margin:** HonestDiD (`11.44x–415.47x`) and dCDH (`4.00x–5.78x`) see the largest speedups because zero-allocation two-phase Simplex LP and cache-friendly parallel loops eliminate per-call LP/interpreter overhead in Python, R, and Stata. For Sun–Abraham, compiled BLAS/C++ routines inside Python (`NumPy`/`SciPy`) and R (`fixest`) narrow the gap to `1.60x–1.97x` (still **`15.98x`** faster than StataNow 19.5 SE), while `didimp-rs` achieves this with zero external C/BLAS dependencies.
-- **Multi-core scaling and host coverage:** Wall-clock time on `scale.csv` improves from `122.33 ms` (10 threads, `m5`) to `93.37 ms` (18 threads, `ms5`) with bit-for-bit identical estimates (`0.000e+00` diff). Benchmark host `rust_b1` (Linux x86_64) was skipped (`null`) in the current `benchmarks/results.json` snapshot.
-- **Pure Conditional ARP caveat:** `ConfidenceSetMethod::Conditional` under $\Delta^{\text{RM}}(\bar{M})$ produces noticeably wider intervals than Python, R, and StataNow in the parity suite (`max_abs_diff = 0.6047` at `parity.csv` $\bar{M}=0.5$). Until the multi-polyhedron vertex conditioning discrepancy is resolved, use Rambachan & Roth's recommended `ConfidenceSetMethod::Hybrid` for $\Delta^{\text{RM}}$ and `ConfidenceSetMethod::Flci` for $\Delta^{\text{SD}}$.
-- **Memory & FE projection regime:** Sun–Abraham dense QR uses $O(M_{\text{est}}(J + K))$ memory. The Schur-complement two-way FE projector uses an exact balanced fast path when balanced and unweighted, direct Cholesky factorization for $T_{\text{est}} \le 512$, and Jacobi-preconditioned CG for $T_{\text{est}} > 512$.
-- **Empirical fleet dataset scope:** `cms_medicaid_sdud_real.csv` in `$REAL_DATA_DIR` covers only state `AK` and quarters `2026 Q1–Q2` (20,000 rows, 8,206 positive non-suppressed). Consequently, multi-state panel benchmarks are deterministically generated with KFF Medicaid expansion cohort timing calibrated to the empirical CMS log-reimbursement distribution (documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md)).
-- **Audit artifacts note:** `docs/AUDIT_REPORT.md` is not present in this repository snapshot; empirical audit and parity evidence are recorded directly in [`benchmarks/results.json`](benchmarks/results.json), [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), and the 65-test suite executed by [`scripts/verify.sh`](scripts/verify.sh).
+- **Where Rust wins most:** On `scale.csv` ($M = 40{,}000$), `didimp-rs` achieves **`301.64x`** end-to-end speedup over Python 3.12 (`ms5`), **`279.81x`** over Python 3.12 (`m4`), **`40.47x`** over R 4.6.2 (`m5`), and **`63.67x`** over StataNow 19.5 SE (`mm4`). HonestDiD (`10.55x–438.54x`) and Sun–Abraham (`39.20x–310.34x`) gain the most from zero-allocation Simplex LP loops, exact closed-form/Schur FWL projection, and compiled QR without interpreter dispatch; dCDH (`6.44x–13.53x`) scales through cache-friendly array passes and `std::thread::scope` bootstrap draws.
+- **Single-core vs. multi-core scaling:** On `scale.csv`, parallelizing across cores improves total runtime from `61.00 ms` (1T) to `22.61 ms` (18T) on `ms5` (`2.70x`) and `60.49 ms` (1T) to `27.08 ms` (10T) on `m5` (`2.23x`), driven primarily by HonestDiD (`53.08 ms -> 15.20 ms` on `ms5`), while Sun–Abraham (`3.34 ms -> 3.21 ms`) and dCDH (`4.57 ms -> 4.18 ms`) are already single-digit-millisecond operations at $M = 40{,}000$. Estimates remain bit-for-bit identical across thread counts (`max_abs_diff = 0.000e+00`).
+- **Missing host / audit artifact notes:** Benchmark host `rust_b1` was skipped (`null`) in the current [`benchmarks/results.json`](benchmarks/results.json) snapshot. `docs/AUDIT_REPORT.md` is not present in this repository snapshot; empirical audit, provenance, and parity verification evidence reside in [`benchmarks/results.json`](benchmarks/results.json), [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), [`docs/EMPIRICAL_RESULTS.md`](docs/EMPIRICAL_RESULTS.md), [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md), and [`scripts/verify.sh`](scripts/verify.sh).
+- **Memory & FE projection regimes:** Sun–Abraham dense QR uses $O(M_{\text{est}}(J + K))$ memory. The Schur-complement two-way FE projector selects an exact balanced fast path when balanced and unweighted, direct Cholesky factorization for $T_{\text{est}} \le 512$, and Jacobi-preconditioned CG for $T_{\text{est}} > 512$.
+- **Empirical fleet dataset scope:** `cms_medicaid_sdud_real.csv` in `$REAL_DATA_DIR` covers only state `AK` and quarters `2026 Q1–Q2` (`20,000` rows, `8,206` positive non-suppressed). Consequently, the multi-state `scale.csv` / `parity.csv` benchmarks are deterministically generated with KFF Medicaid expansion cohort timing calibrated to that empirical CMS log-reimbursement distribution, while full multi-state/multi-county real-data empirical validation uses `fdic_sod_hhi_real.csv` (`3,091` U.S. counties $\times$ `6` years).
 
 ## License
 

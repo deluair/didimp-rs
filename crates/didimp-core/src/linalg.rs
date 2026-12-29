@@ -197,7 +197,8 @@ impl Matrix {
         out
     }
 
-    /// Matrix-matrix product `self * rhs` with 4x-unrolled FMA row accumulation.
+    /// Matrix-matrix product `self * rhs` using L1/L2 cache-blocked tiling (32x32x32)
+    /// and 4x-unrolled FMA-friendly row accumulation.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         if self.cols != rhs.rows {
             return Err(DidimpError::DimensionMismatch {
@@ -205,16 +206,31 @@ impl Matrix {
                 actual: format!("{}x{}", rhs.rows, rhs.cols),
             });
         }
-        let mut out = Self::zeros(self.rows, rhs.cols);
-        for i in 0..self.rows {
-            let row_i = &self.data[i * self.cols..(i + 1) * self.cols];
-            let out_i = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
-            for (k, &a_ik) in row_i.iter().enumerate() {
-                if a_ik == 0.0 {
-                    continue;
+        let m = self.rows;
+        let k_dim = self.cols;
+        let n = rhs.cols;
+        let mut out = Self::zeros(m, n);
+        const BM: usize = 32;
+        const BK: usize = 32;
+        const BN: usize = 64;
+        for i0 in (0..m).step_by(BM) {
+            let i_end = (i0 + BM).min(m);
+            for k0 in (0..k_dim).step_by(BK) {
+                let k_end = (k0 + BK).min(k_dim);
+                for j0 in (0..n).step_by(BN) {
+                    let j_end = (j0 + BN).min(n);
+                    for i in i0..i_end {
+                        let out_ij = &mut out.data[i * n + j0..i * n + j_end];
+                        let a_row = &self.data[i * k_dim..i * k_dim + k_end];
+                        for (k, &a_ik) in a_row.iter().enumerate().skip(k0) {
+                            if a_ik == 0.0 {
+                                continue;
+                            }
+                            let rhs_kj = &rhs.data[k * n + j0..k * n + j_end];
+                            axpy4_pos_unrolled(out_ij, a_ik, rhs_kj);
+                        }
+                    }
                 }
-                let rhs_k = &rhs.data[k * rhs.cols..(k + 1) * rhs.cols];
-                axpy4_pos_unrolled(out_i, a_ik, rhs_k);
             }
         }
         Ok(out)
@@ -1047,6 +1063,8 @@ impl LuDecomposition {
     }
 
     /// Solves $A^\top y = c$ into pre-allocated `y` using scratch `z` (zero allocation).
+    ///
+    /// Uses row-oriented `axpy4_neg_unrolled` sweeps so `lu.data` is traversed contiguously.
     pub(crate) fn solve_transpose_into(
         &self,
         c: &[f64],
@@ -1061,26 +1079,33 @@ impl LuDecomposition {
             });
         }
         z.copy_from_slice(c);
+        // Forward substitution for U^T w = c in contiguous row order.
         for i in 0..n {
-            let mut sum = z[i];
-            for j in 0..i {
-                sum -= self.lu.data[j * n + i] * z[j];
-            }
-            let diag = self.lu.data[i * n + i];
+            let row_off = i * n;
+            let diag = self.lu.data[row_off + i];
             if diag == 0.0 || !diag.is_finite() {
                 return Err(DidimpError::SingularMatrix {
                     context: "LuDecomposition::solve_transpose_into",
                     detail: format!("zero diagonal at U[{i}, {i}]"),
                 });
             }
-            z[i] = sum / diag;
-        }
-        for i in (0..n).rev() {
-            let mut sum = z[i];
-            for j in (i + 1)..n {
-                sum -= self.lu.data[j * n + i] * z[j];
+            let wi = z[i] / diag;
+            z[i] = wi;
+            if i + 1 < n {
+                axpy4_neg_unrolled(
+                    &mut z[i + 1..n],
+                    wi,
+                    &self.lu.data[row_off + i + 1..row_off + n],
+                );
             }
-            z[i] = sum;
+        }
+        // Backward substitution for L^T v = w in contiguous row order (L has unit diagonal).
+        for i in (0..n).rev() {
+            if i > 0 {
+                let row_off = i * n;
+                let vi = z[i];
+                axpy4_neg_unrolled(&mut z[..i], vi, &self.lu.data[row_off..row_off + i]);
+            }
         }
         for i in 0..n {
             y[self.piv[i]] = z[i];
@@ -1556,25 +1581,57 @@ impl CholeskyDecomposition {
         Ok(x)
     }
 
-    /// Computes $A^{-1}$ from $L$.
-    pub fn inverse(&self) -> Result<Matrix> {
+    /// Solves $A x = b$ into pre-allocated `x` using scratch `y` (zero allocation).
+    pub(crate) fn solve_into(&self, b: &[f64], x: &mut [f64], y: &mut [f64]) -> Result<()> {
         let n = self.n;
-        let mut inv = Matrix::zeros(n, n);
-        let mut e = vec![0.0_f64; n];
-        for col in 0..n {
-            e[col] = 1.0;
-            let x = self.solve(&e)?;
-            e[col] = 0.0;
-            for row in 0..n {
-                inv.data[row * n + col] = x[row];
+        if b.len() != n || x.len() != n || y.len() != n {
+            return Err(DidimpError::DimensionMismatch {
+                expected: format!("b, x, y length == {n}"),
+                actual: format!("b={}, x={}, y={}", b.len(), x.len(), y.len()),
+            });
+        }
+        // Forward substitution: L y = b.
+        for i in 0..n {
+            let row_off = i * n;
+            let dot = dot4_unrolled(&self.lower.data[row_off..row_off + i], &y[..i]);
+            y[i] = (b[i] - dot) / self.lower.data[row_off + i];
+        }
+        // Row-oriented backward substitution: L^T x = y (contiguous access).
+        x.copy_from_slice(y);
+        for i in (0..n).rev() {
+            let row_off = i * n;
+            let xi = x[i] / self.lower.data[row_off + i];
+            x[i] = xi;
+            if i > 0 {
+                axpy4_neg_unrolled(&mut x[..i], xi, &self.lower.data[row_off..row_off + i]);
             }
         }
-        // Enforce exact floating-point symmetry.
+        Ok(())
+    }
+
+    /// Computes $A^{-1} = L^{-\top} L^{-1}$ from $L$ using contiguous row-oriented inversion.
+    pub fn inverse(&self) -> Result<Matrix> {
+        let n = self.n;
+        // Build L^{-1} row by row using contiguous axpy4 updates (no strided reads).
+        let mut l_inv_t = Matrix::zeros(n, n); // stores (L^{-1})^T so column j of L^{-1} is contiguous row j.
+        for j in 0..n {
+            let row_j = &mut l_inv_t.data[j * n..(j + 1) * n];
+            row_j[j] = 1.0 / self.lower.data[j * n + j];
+            for i in (j + 1)..n {
+                let l_row = &self.lower.data[i * n + j..i * n + i];
+                let dot = dot4_unrolled(l_row, &row_j[j..i]);
+                row_j[i] = -dot / self.lower.data[i * n + i];
+            }
+        }
+        // Form symmetric A^{-1} = (L^{-1})^T * L^{-1} using contiguous row dot products.
+        let mut inv = Matrix::zeros(n, n);
         for i in 0..n {
-            for j in (i + 1)..n {
-                let avg = 0.5 * (inv.data[i * n + j] + inv.data[j * n + i]);
-                inv.data[i * n + j] = avg;
-                inv.data[j * n + i] = avg;
+            for j in i..n {
+                let row_i = &l_inv_t.data[i * n + j..i * n + n];
+                let row_j = &l_inv_t.data[j * n + j..j * n + n];
+                let val = dot4_unrolled(row_i, row_j);
+                inv.data[i * n + j] = val;
+                inv.data[j * n + i] = val;
             }
         }
         Ok(inv)
@@ -2347,20 +2404,26 @@ impl TwoWayFeProjector {
                         SchurSolver::DirectCholesky { chol } => {
                             let n = chol.n;
                             for i in 0..n {
+                                let row_off = i * n;
                                 let dot = dot4_unrolled(
-                                    &chol.lower.data[i * n..i * n + i],
+                                    &chol.lower.data[row_off..row_off + i],
                                     &ws.chol_y[..i],
                                 );
-                                ws.chol_y[i] = (ws.rhs_red[i] - dot) / chol.lower.data[i * n + i];
+                                ws.chol_y[i] = (ws.rhs_red[i] - dot) / chol.lower.data[row_off + i];
                             }
                             ws.lambda_red.copy_from_slice(&ws.chol_y);
+                            // Row-oriented contiguous backward substitution for L^T x = y.
                             for i in (0..n).rev() {
-                                let mut sum = 0.0_f64;
-                                for k in (i + 1)..n {
-                                    sum += chol.lower.data[k * n + i] * ws.lambda_red[k];
+                                let row_off = i * n;
+                                let xi = ws.lambda_red[i] / chol.lower.data[row_off + i];
+                                ws.lambda_red[i] = xi;
+                                if i > 0 {
+                                    axpy4_neg_unrolled(
+                                        &mut ws.lambda_red[..i],
+                                        xi,
+                                        &chol.lower.data[row_off..row_off + i],
+                                    );
                                 }
-                                ws.lambda_red[i] =
-                                    (ws.lambda_red[i] - sum) / chol.lower.data[i * n + i];
                             }
                         }
                         SchurSolver::JacobiPcg { inv_diag } => {

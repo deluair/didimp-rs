@@ -1054,14 +1054,31 @@ pub fn compute_flci(
     );
 
     // Post-treatment bias factor b_post(l) = sum_{k=0}^{T_post-1} |sum_{t=k+1}^{T_post} (t - k) l_t|.
-    let mut b_post_terms = Vec::with_capacity(n_post);
+    let mut b_post_sum = 0.0_f64;
+    let mut b_post_comp = 0.0_f64;
     for k in 0..n_post {
-        let inner: Vec<f64> = (k..n_post)
-            .map(|j| ((j + 1 - k) as f64) * l_vec[j])
-            .collect();
-        b_post_terms.push(compensated_sum(&inner).abs());
+        let mut inner_s = 0.0_f64;
+        let mut inner_c = 0.0_f64;
+        for j in k..n_post {
+            let term = ((j + 1 - k) as f64) * l_vec[j];
+            let t = inner_s + term;
+            if inner_s.abs() >= term.abs() {
+                inner_c += (inner_s - t) + term;
+            } else {
+                inner_c += (term - t) + inner_s;
+            }
+            inner_s = t;
+        }
+        let abs_v = (inner_s + inner_c).abs();
+        let t = b_post_sum + abs_v;
+        if b_post_sum.abs() >= abs_v.abs() {
+            b_post_comp += (b_post_sum - t) + abs_v;
+        } else {
+            b_post_comp += (abs_v - t) + b_post_sum;
+        }
+        b_post_sum = t;
     }
-    let b_post = compensated_sum(&b_post_terms);
+    let b_post = b_post_sum + b_post_comp;
 
     // Base vector v0 = [0, ..., 0, C_l, l_1, ..., l_{T_post}].
     let mut v0 = vec![0.0_f64; total];
@@ -1436,6 +1453,9 @@ fn psd_sqrt(sigma: &Matrix) -> Result<Matrix> {
 /// Reusable scratch workspace for zero-allocation ARP null-test evaluations.
 struct ArpEvalWorkspace {
     lp_ws: SimplexWorkspace,
+    primal_buf: Vec<f64>,
+    basis_buf: Vec<usize>,
+    basis_rows: Vec<usize>,
     y_tilde: Vec<f64>,
     neg_y: Vec<f64>,
     sig_gamma: Vec<f64>,
@@ -1458,6 +1478,9 @@ impl ArpEvalWorkspace {
         let r = ctx.n_post;
         Self {
             lp_ws: ctx.dual_lp.new_workspace(),
+            primal_buf: vec![0.0; m_a],
+            basis_buf: Vec::with_capacity(r),
+            basis_rows: Vec::with_capacity(r),
             y_tilde: vec![0.0; m_a],
             neg_y: vec![0.0; m_a],
             sig_gamma: vec![0.0; m_a],
@@ -1733,8 +1756,13 @@ impl ArpPolyContext {
             ws.neg_y[j] = -yj;
         }
 
-        let sol = self.dual_lp.solve_full(&ws.neg_y, &mut ws.lp_ws)?;
-        match sol.status {
+        let (sol_status, sol_obj) = self.dual_lp.solve_full_into(
+            &ws.neg_y,
+            &mut ws.lp_ws,
+            &mut ws.primal_buf,
+            &mut ws.basis_buf,
+        )?;
+        match sol_status {
             LpStatus::Infeasible => {
                 // No valid dual weights satisfy gamma^T tilde_X = 0, gamma^T norm_tilde_sd = 1:
                 // parameter is unidentified on this component -> cannot reject.
@@ -1750,8 +1778,8 @@ impl ArpPolyContext {
             LpStatus::Optimal => {}
         }
 
-        let eta_hat = -sol.objective;
-        let gamma = &sol.primal;
+        let eta_hat = -sol_obj;
+        let gamma = &ws.primal_buf[..self.m_a];
 
         // First-stage Hybrid LF rejection check.
         if options.method == ConfidenceSetMethod::Hybrid {
@@ -1803,20 +1831,20 @@ impl ArpPolyContext {
             }
             (lo, hi)
         } else {
-            let basis_rows: Vec<usize> = sol
-                .basis
-                .iter()
-                .copied()
-                .filter(|&idx| idx < self.m_a)
-                .collect();
+            ws.basis_rows.clear();
+            for &idx in &ws.basis_buf {
+                if idx < self.m_a {
+                    ws.basis_rows.push(idx);
+                }
+            }
 
-            let is_strictly_nondegenerate =
-                basis_rows.len() == self.n_post && basis_rows.iter().all(|&j| gamma[j] > 1e-8);
+            let is_strictly_nondegenerate = ws.basis_rows.len() == self.n_post
+                && ws.basis_rows.iter().all(|&j| gamma[j] > 1e-8);
 
             let fast_bounds = if is_strictly_nondegenerate {
                 let r = self.n_post;
                 let b_slice = ws.b_dual.as_mut_slice();
-                for (row_i, &j_idx) in basis_rows.iter().enumerate() {
+                for (row_i, &j_idx) in ws.basis_rows.iter().enumerate() {
                     let row_off = row_i * r;
                     for col_k in 0..r {
                         b_slice[row_off + col_k] =
@@ -1824,7 +1852,7 @@ impl ArpPolyContext {
                     }
                 }
                 if ws.b_lu.factorize_into(&ws.b_dual).is_ok() {
-                    for (row_i, &j_idx) in basis_rows.iter().enumerate() {
+                    for (row_i, &j_idx) in ws.basis_rows.iter().enumerate() {
                         ws.s_b[row_i] = ws.s_stat[j_idx];
                         ws.c_b[row_i] = ws.c_proj[j_idx];
                     }
@@ -1842,7 +1870,7 @@ impl ArpPolyContext {
                     )?;
 
                     ws.in_basis.fill(false);
-                    for &j in &basis_rows {
+                    for &j in &ws.basis_rows {
                         ws.in_basis[j] = true;
                     }
                     let mut lo = f64::NEG_INFINITY;
@@ -1920,16 +1948,35 @@ impl ArpPolyContext {
         c_proj: &[f64],
         eta_hat: f64,
     ) -> Result<(f64, f64)> {
-        let mut a_trunc = Matrix::zeros(self.m_a, self.n_post);
+        let mut active_rows = Vec::with_capacity(self.m_a * self.n_post);
         let mut rhs_trunc = Vec::with_capacity(self.m_a);
+        let mut m_act = 0usize;
         for j in 0..self.m_a {
-            a_trunc.set(j, 0, c_proj[j] - self.norm_tilde_sd[j])?;
+            let c0 = c_proj[j] - self.norm_tilde_sd[j];
+            let mut max_abs = c0.abs();
             for k in 0..(self.n_post - 1) {
-                a_trunc.set(j, 1 + k, -self.tilde_x.get(j, k).unwrap_or(0.0))?;
+                let v = (-self.tilde_x.get(j, k).unwrap_or(0.0)).abs();
+                if v > max_abs {
+                    max_abs = v;
+                }
+            }
+            // Skip mathematically tautological 0 <= 0 rows (e.g. active dual constraints with
+            // pure IEEE-754 cancellation noise) so Simplex never pivots on roundoff.
+            if max_abs <= 1e-12 {
+                continue;
+            }
+            active_rows.push(c0);
+            for k in 0..(self.n_post - 1) {
+                active_rows.push(-self.tilde_x.get(j, k).unwrap_or(0.0));
             }
             rhs_trunc.push(-s_stat[j]);
+            m_act += 1;
         }
-        let senses = vec![LpConstraintSense::LessEqual; self.m_a];
+        if m_act == 0 {
+            return Ok((f64::NEG_INFINITY, f64::INFINITY));
+        }
+        let a_trunc = Matrix::from_row_major(m_act, self.n_post, active_rows)?;
+        let senses = vec![LpConstraintSense::LessEqual; m_act];
         let bounds = vec![VarBound::free(); self.n_post];
         let opts = LpOptions::default();
 
@@ -2510,14 +2557,133 @@ pub fn compute_honest_did(
         hybrid_mc_draws: config.hybrid_mc_draws,
         seed: config.seed,
         grid_points: config.grid_points,
-        n_threads: if threads > 1 && config.grid.len() >= 2 {
-            (threads / config.grid.len()).max(1)
-        } else {
-            threads
-        },
+        n_threads: 1,
     };
 
-    let points: Vec<SensitivityPoint> = if threads > 1 && config.grid.len() >= 2 {
+    let points: Vec<SensitivityPoint> = if matches!(
+        config.ci_method,
+        ConfidenceSetMethod::Conditional | ConfidenceSetMethod::Hybrid
+    ) && threads > 1
+        && !config.grid.is_empty()
+    {
+        // Flatten (grid_idx, poly_idx) across a single thread::scope so all CPU cores stay balanced
+        // without nested thread-team spawning overhead.
+        let l_norm_sq = validate_l_vec(&config.l_vec, input.n_post)?;
+        validate_arp_options(&arp_opts)?;
+        let b_perp = orthonormal_complement(&config.l_vec)?;
+        let sigma_sqrt = psd_sqrt(&input.vcov)?;
+        let n_grid = config.grid.len();
+
+        let mut all_polys: Vec<Vec<PolyhedronSpec>> = Vec::with_capacity(n_grid);
+        let mut work_items: Vec<(usize, usize)> = Vec::new();
+        for (gi, &param) in config.grid.iter().enumerate() {
+            let restr = restriction_for_param(config, param);
+            let polys = build_polyhedra(input.n_pre, input.n_post, &restr)?;
+            for pi in 0..polys.len() {
+                work_items.push((gi, pi));
+            }
+            all_polys.push(polys);
+        }
+
+        let n_items = work_items.len();
+        let workers = threads.min(n_items).max(1);
+        let chunk = n_items.div_ceil(workers);
+        let b_perp_ref = &b_perp;
+        let sigma_sqrt_ref = &sigma_sqrt;
+        let all_polys_ref = &all_polys;
+
+        let item_results: Vec<(usize, IdentifiedSet, ConfidenceInterval)> = thread::scope(
+            |scope| -> Result<Vec<(usize, IdentifiedSet, ConfidenceInterval)>> {
+                let mut handles = Vec::with_capacity(workers);
+                for items_chunk in work_items.chunks(chunk) {
+                    handles.push(scope.spawn(
+                        move || -> Result<Vec<(usize, IdentifiedSet, ConfidenceInterval)>> {
+                            let mut out = Vec::with_capacity(items_chunk.len());
+                            for &(gi, pi) in items_chunk {
+                                let poly = &all_polys_ref[gi][pi];
+                                let id_set =
+                                    identified_set_single_poly(input, &config.l_vec, poly)?;
+                                let ctx = ArpPolyContext::build(
+                                    input,
+                                    &config.l_vec,
+                                    l_norm_sq,
+                                    b_perp_ref,
+                                    sigma_sqrt_ref,
+                                    poly,
+                                    &arp_opts,
+                                )?;
+                                let ci = ctx.invert_ci(id_set, orig_est, orig_se, &arp_opts)?;
+                                out.push((gi, id_set, ci));
+                            }
+                            Ok(out)
+                        },
+                    ));
+                }
+                let mut merged = Vec::with_capacity(n_items);
+                for h in handles {
+                    let v = h.join().map_err(|_| DidimpError::InvalidConfiguration {
+                        parameter: "n_threads",
+                        reason: "HonestDiD flat ARP worker thread panicked".to_string(),
+                    })??;
+                    merged.extend(v);
+                }
+                Ok(merged)
+            },
+        )?;
+
+        let mut id_lo = vec![f64::INFINITY; n_grid];
+        let mut id_hi = vec![f64::NEG_INFINITY; n_grid];
+        let mut id_any = vec![false; n_grid];
+        let mut ci_lo = vec![f64::INFINITY; n_grid];
+        let mut ci_hi = vec![f64::NEG_INFINITY; n_grid];
+        let mut ci_any = vec![false; n_grid];
+
+        for (gi, id_s, ci_s) in item_results {
+            if let IdentifiedSet::Interval { lower, upper } = id_s {
+                id_any[gi] = true;
+                if lower < id_lo[gi] {
+                    id_lo[gi] = lower;
+                }
+                if upper > id_hi[gi] {
+                    id_hi[gi] = upper;
+                }
+            }
+            if let ConfidenceInterval::Interval { lower, upper } = ci_s {
+                ci_any[gi] = true;
+                if lower < ci_lo[gi] {
+                    ci_lo[gi] = lower;
+                }
+                if upper > ci_hi[gi] {
+                    ci_hi[gi] = upper;
+                }
+            }
+        }
+
+        (0..n_grid)
+            .map(|gi| SensitivityPoint {
+                param: config.grid[gi],
+                identified_set: if id_any[gi] {
+                    IdentifiedSet::Interval {
+                        lower: id_lo[gi],
+                        upper: id_hi[gi],
+                    }
+                } else {
+                    IdentifiedSet::Empty
+                },
+                confidence_interval: Some(if ci_any[gi] {
+                    ConfidenceInterval::Interval {
+                        lower: ci_lo[gi],
+                        upper: ci_hi[gi],
+                    }
+                } else {
+                    ConfidenceInterval::Empty
+                }),
+                flci_details: None,
+            })
+            .collect()
+    } else if threads > 1 && config.grid.len() >= 2 {
+        let mut local_arp_opts = arp_opts;
+        local_arp_opts.n_threads = (threads / config.grid.len()).max(1);
         let workers = threads.min(config.grid.len());
         let chunk = config.grid.len().div_ceil(workers);
         thread::scope(|scope| -> Result<Vec<SensitivityPoint>> {
@@ -2536,7 +2702,8 @@ pub fn compute_honest_did(
                                 (Some(c), Some(det))
                             }
                             ConfidenceSetMethod::Conditional | ConfidenceSetMethod::Hybrid => {
-                                let c = compute_arp_ci(input, &config.l_vec, &restr, &arp_opts)?;
+                                let c =
+                                    compute_arp_ci(input, &config.l_vec, &restr, &local_arp_opts)?;
                                 (Some(c), None)
                             }
                         };
@@ -2561,6 +2728,8 @@ pub fn compute_honest_did(
             Ok(merged)
         })?
     } else {
+        let mut local_arp_opts = arp_opts;
+        local_arp_opts.n_threads = threads;
         let mut pts = Vec::with_capacity(config.grid.len());
         for &param in &config.grid {
             let restr = restriction_for_param(config, param);
@@ -2572,7 +2741,7 @@ pub fn compute_honest_did(
                     (Some(c), Some(det))
                 }
                 ConfidenceSetMethod::Conditional | ConfidenceSetMethod::Hybrid => {
-                    let c = compute_arp_ci(input, &config.l_vec, &restr, &arp_opts)?;
+                    let c = compute_arp_ci(input, &config.l_vec, &restr, &local_arp_opts)?;
                     (Some(c), None)
                 }
             };

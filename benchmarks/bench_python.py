@@ -2148,14 +2148,15 @@ def main() -> None:
             verify_statsmodels=False,
         )
     out["meta"]["peak_rss_mb"] = peak_rss_mb()
+    out["scale_ms_median"] = float(out["scale"]["median_ms"])
 
     args.output.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     summary = {
         "output": str(args.output),
         "peak_rss_mb": round(out["meta"]["peak_rss_mb"], 2),
+        "scale_ms_median": out["scale_ms_median"],
         "parity_median_ms": round(out["parity"]["median_ms"], 2),
         "parity_components_ms": {k: round(v, 2) for k, v in out["parity"]["component_median_ms"].items()},
-        "scale_median_ms": round(out["scale"]["median_ms"], 2),
         "scale_components_ms": {k: round(v, 2) for k, v in out["scale"]["component_median_ms"].items()},
     }
     if "parity_switching" in out:

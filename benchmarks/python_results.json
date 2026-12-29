@@ -7,7 +7,7 @@
     "statsmodels": "0.15.0",
     "bootstrap_reps": 200,
     "scale_runs": 3,
-    "peak_rss_mb": 673.703125
+    "peak_rss_mb": 673.09375
   },
   "parity": {
     "input": "/Volumes/T7/rust-econ-fleet/repos/didimp-rs/benchmarks/data/parity.csv",
@@ -19,19 +19,19 @@
       "is_balanced": true,
       "is_unweighted": true
     },
-    "load_ms": 2.315749996341765,
-    "cold_ms": 7029.638626030646,
+    "load_ms": 2.137333038263023,
+    "cold_ms": 6930.511917104013,
     "runs": 3,
     "runs_ms": [
-      7031.910875928588,
-      6970.275791012682,
-      7033.057707943954
+      6950.120165944099,
+      6966.588749084622,
+      6924.233249970712
     ],
-    "median_ms": 7031.910875928588,
+    "median_ms": 6950.120165944099,
     "component_median_ms": {
-      "sun_abraham": 2.3158749099820852,
-      "dcdh": 3.0882079154253006,
-      "honest_did": 7026.520667015575
+      "sun_abraham": 2.344875014387071,
+      "dcdh": 3.0949580250307918,
+      "honest_did": 6944.594791042618
     },
     "sun_abraham": {
       "applicable": true,
@@ -2595,19 +2595,19 @@
       "is_balanced": true,
       "is_unweighted": true
     },
-    "load_ms": 11.087500024586916,
-    "cold_ms": 6999.136873986572,
+    "load_ms": 11.176791973412037,
+    "cold_ms": 6802.559291012585,
     "runs": 3,
     "runs_ms": [
-      6864.2004990251735,
-      6921.059375978075,
-      6894.526417949237
+      7015.360374934971,
+      6819.181666942313,
+      6729.052459006198
     ],
-    "median_ms": 6894.526417949237,
+    "median_ms": 6819.181666942313,
     "component_median_ms": {
-      "sun_abraham": 128.8516669301316,
-      "dcdh": 28.177500003948808,
-      "honest_did": 6743.061542045325
+      "sun_abraham": 125.92483300250024,
+      "dcdh": 26.922374963760376,
+      "honest_did": 6665.8585839904845
     },
     "sun_abraham": {
       "applicable": true,
@@ -9188,17 +9188,17 @@
       "is_balanced": true,
       "is_unweighted": true
     },
-    "load_ms": 1.125458045862615,
-    "cold_ms": 6973.438833956607,
+    "load_ms": 1.1077499948441982,
+    "cold_ms": 7007.838083081879,
     "runs": 1,
     "runs_ms": [
-      6836.118249921128
+      6818.609208916314
     ],
-    "median_ms": 6836.118249921128,
+    "median_ms": 6818.609208916314,
     "component_median_ms": {
-      "sun_abraham": 0.058249919675290585,
-      "dcdh": 3.1153750605881214,
-      "honest_did": 6832.944624940865
+      "sun_abraham": 0.05958392284810543,
+      "dcdh": 3.1662919791415334,
+      "honest_did": 6815.383333014324
     },
     "sun_abraham": {
       "applicable": false,
@@ -9838,5 +9838,6 @@
       ],
       "source": "dcdh_analytical"
     }
-  }
+  },
+  "scale_ms_median": 6819.181666942313
 }
